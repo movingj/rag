@@ -38,3 +38,6 @@ TECHNICAL.md
 # ---- 系统垃圾文件 ----
 .DS_Store
 Thumbs.db
+
+**/.venv/**
+**/node_modules/**

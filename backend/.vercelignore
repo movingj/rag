@@ -25,3 +25,11 @@ benchmark.py
 seed_docs.py
 .DS_Store
 Thumbs.db
+
+# ---- Vercel 本地构建缓存（旧版依赖会残留其中）----
+.vercel/
+
+# 兜底：若忽略规则在仓库根层级求值，也要排掉这两个巨型目录
+**/.venv/**
+**/node_modules/**
+**/frontend/**
