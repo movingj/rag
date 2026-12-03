@@ -28,9 +28,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libgomp1 \
     && rm -rf /var/lib/apt/lists/*
 
-# 依赖层单独缓存（backend/requirements.txt 与根目录版本保持一致）
-COPY requirements.txt /tmp/requirements.txt
-RUN pip install -r /tmp/requirements.txt && rm /tmp/requirements.txt
+# 依赖层单独缓存（requirements-local.txt 含 milvus-lite 与 OCR，仅容器/单机使用）
+COPY requirements.txt requirements-local.txt /tmp/
+RUN pip install -r /tmp/requirements-local.txt && rm /tmp/requirements.txt /tmp/requirements-local.txt
 
 # backend 目录整体作为应用根目录；config.json / 本地数据库 / 日志 / 上传文件由 .dockerignore 排除
 COPY . .

@@ -1,0 +1,9 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "functions": {
+    "index.py": {
+      "maxDuration": 60,
+      "excludeFiles": "{**/__pycache__/**,**/*.pyc,logs/**,milvus_demo.db/**,milvus_lite_test.db/**,uploads/**,benchmark.py,seed_docs.py,config.json}"
+    }
+  }
+}

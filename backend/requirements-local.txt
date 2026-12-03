@@ -1,0 +1,12 @@
+# ---------------------------------------------------------------------------
+# 本地 / 容器全功能依赖（backend 作为构建上下文时使用，docker build backend/）
+# 不要用于 Vercel：装完约 810MB，会触发 LAMBDA_SIZE_EXCEEDED（上限 500MB）
+#
+# 相比 requirements.txt 多出：
+#   - milvus-lite   嵌入式向量库（数据落地本地文件，适合单机）
+#   - rapidocr      扫描件 PDF 的本地 OCR（onnxruntime + opencv）
+# ---------------------------------------------------------------------------
+-r requirements.txt
+
+milvus-lite>=2.4
+rapidocr-onnxruntime>=1.4

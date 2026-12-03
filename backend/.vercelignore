@@ -1,0 +1,27 @@
+# Vercel 上传忽略清单（项目 Root Directory = backend 时生效）
+# 语法同 .gitignore；避免把密钥、本地数据和缓存打进函数包。
+
+# ---- 虚拟环境与缓存 ----
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# ---- 本地数据与密钥（严禁上传）----
+config.json
+.env
+.env.*
+logs/
+milvus_demo.db/
+milvus_lite_test.db/
+uploads/
+*.log
+
+# ---- 开发期脚本与系统文件 ----
+benchmark.py
+seed_docs.py
+.DS_Store
+Thumbs.db

@@ -1,16 +1,17 @@
-# backend/ 作为独立构建上下文（docker build backend/）时使用。
-# 与仓库根目录 requirements-local.txt 保持一致：容器内需要 OCR 与 milvus-lite。
-# Vercel 部署请使用根目录的 requirements.txt（已裁剪，见文件内说明）。
+# ---------------------------------------------------------------------------
+# Vercel 精简依赖（Root Directory = backend 时，Vercel 读取的就是本文件）
+# 与仓库根目录 requirements.txt 保持一致：不含 milvus-lite / OCR，
+# 实测装完约 271MB，低于 Vercel 函数包 500MB 上限。
+#
+# 本地开发与容器构建请用 requirements-local.txt（含 milvus-lite 与扫描件 OCR）。
+# ---------------------------------------------------------------------------
 fastapi>=0.115,<1.0
 uvicorn>=0.30
 httpx>=0.27
 python-dotenv>=1.0
 numpy>=2.0
+# pymilvus >=3.0 起 milvus-lite 变成可选 extra，不再被动安装
 pymilvus>=3.0,<4
 pdfplumber>=0.11
 python-docx>=1.1
 python-multipart>=0.0.9
-
-# 容器/单机专有：嵌入式向量库 + 扫描件 OCR
-milvus-lite>=2.4
-rapidocr-onnxruntime>=1.4

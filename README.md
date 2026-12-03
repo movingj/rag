@@ -122,16 +122,20 @@ python benchmark.py --endpoint /healthz --mode rps --rps 200 --duration 15
 
 ## 部署到 Vercel
 
-Vercel 的 Python 函数包上限为 **500MB**（且默认不做 tree-shaking），而本地全功能依赖装完约 **604MB**，
-直接部署会报「文件超出大小」。仓库已按平台拆分配置：
+Vercel 的 Python 函数包上限为 **500MB**（且默认不做 tree-shaking），而本地全功能依赖
+在 Vercel Linux 构建中实测 **810.66MB**，直接部署会报 `LAMBDA_SIZE_EXCEEDED`。
+根因是 Vercel 项目的 Root Directory 设为 `backend`，读的是 `backend/requirements.txt`（全量）。
+
+仓库已按平台拆分配置，**两种 Root Directory 都能直接部署**：
 
 | 文件 | 用途 |
 | --- | --- |
-| `requirements.txt` | Vercel 精简依赖（不含 milvus-lite / OCR），实测 271MB |
-| `requirements-local.txt` | 本地与容器全功能依赖（`start.sh`、`Dockerfile` 使用） |
-| `app.py` | Vercel 函数入口，负责剥掉前端的 `/api` 前缀 |
-| `vercel.json` | 函数内存/超时与打包排除规则 |
-| `.vercelignore` | 排除 `.venv`、`node_modules`、本地数据库与密钥 |
+| `requirements.txt` / `backend/requirements.txt` | Vercel 精简依赖（不含 milvus-lite / OCR），实测 271MB |
+| `requirements-local.txt` / `backend/requirements-local.txt` | 本地与容器全功能依赖 |
+| `app.py` / `backend/index.py` | Vercel 函数入口，剥掉前端的 `/api` 前缀 |
+| `vercel.json` / `backend/vercel.json` | 函数超时与打包排除规则 |
+| `.vercelignore` / `backend/.vercelignore` | 排除 `.venv`、`node_modules`、本地数据库与密钥 |
+| `.python-version` / `backend/.python-version` | 固定 Python 3.12 |
 
 完整步骤、环境变量与能力降级说明见 [DEPLOY-VERCEL.md](./DEPLOY-VERCEL.md)。
 
