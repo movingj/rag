@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Button, Card, Checkbox, InputNumber, Popconfirm, Space, Statistic, Table, Tag, Typography, Upload, message } from 'antd';
+import { Button, Card, Checkbox, InputNumber, Popconfirm, Progress, Space, Statistic, Table, Tag, Typography, Upload, message } from 'antd';
 import { DeleteOutlined, InboxOutlined, ReloadOutlined } from '@ant-design/icons';
-import { api, ingestFile } from '../api';
+import { api, uploadChunked } from '../api';
 import { listImports, cancelImport } from '../api';
 
 const STATUS_TAG = {
@@ -18,6 +18,8 @@ export default function DocsPage({ stats, onIngested }) {
   const [chunk, setChunk] = useState(false);
   const [chunkSize, setChunkSize] = useState(500);
   const [chunkOverlap, setChunkOverlap] = useState(50);
+  const [uploading, setUploading] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState(0);
   const [docs, setDocs] = useState([]);
   const [listLoading, setListLoading] = useState(false);
   const [tasks, setTasks] = useState([]);
@@ -79,15 +81,25 @@ export default function DocsPage({ stats, onIngested }) {
   const uploadProps = {
     accept: '.pdf,.docx,.doc,.txt,.md',
     showUploadList: false,
+    disabled: uploading,
     customRequest: async ({ file, onSuccess, onError }) => {
+      setUploading(true);
+      setUploadProgress(0);
       try {
-        const data = await ingestFile(file, chunk ? { chunk, chunk_size: chunkSize, chunk_overlap: chunkOverlap } : { chunk: false });
-        message.success(`「${data.filename}」已创建导入任务，可在下方查看进度`);
+        const data = await uploadChunked(
+          file,
+          { chunk, chunk_size: chunkSize, chunk_overlap: chunkOverlap },
+          (pct) => setUploadProgress(pct)
+        );
+        message.success(`「${data.filename}」上传完成，导入任务已创建，可在下方查看进度`);
         refreshTasks();
         onSuccess(data);
       } catch (err) {
-        message.error(`「${file.name}」导入失败：${err.message}`, 6);
+        message.error(`「${file.name}」上传失败：${err.message}`, 6);
         onError(err);
+      } finally {
+        setUploading(false);
+        setUploadProgress(0);
       }
     },
   };
@@ -171,9 +183,12 @@ export default function DocsPage({ stats, onIngested }) {
             <p className="ant-upload-drag-icon"><InboxOutlined /></p>
             <p className="ant-upload-text">点击或拖拽文件到此处上传</p>
             <p className="ant-upload-hint">
-              自动解析正文与表格，扫描件 PDF 自动 OCR 识别；按上方切分设置入库
+              大文件将自动分片上传，避免超限；自动解析正文与表格，扫描件 PDF 自动 OCR 识别
             </p>
           </Upload.Dragger>
+          {uploading && (
+            <Progress percent={uploadProgress} status="active" size="small" format={(p) => `上传中 ${p}%`} />
+          )}
         </Space>
       </Card>
       <Card

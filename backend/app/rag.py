@@ -51,6 +51,9 @@ class Document:
 
 
 class VectorStore:
+    backend_name = "memory"
+    is_persistent = False
+
     def __init__(self):
         self._docs: list[Document] = []
         self._vectors: np.ndarray | None = None

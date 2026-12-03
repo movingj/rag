@@ -64,6 +64,7 @@ EMBEDDING_TPM = _CONFIG["embedding"]["tpm"]   # 每分钟最大 token 数（None
 
 # embedding 分批与限速参数
 _EMBED_BATCH_TOKEN_LIMIT = 8000   # 单批 token 估算上限（低于常见 TPM 限额，留余量）
+_TPM_SAFETY_FACTOR = 1.3           # TPM 限速安全余量：实际限速低于限额，避免滑窗边界 429
 _CHAR_PER_TOKEN = 1.6             # 粗略 token 估算系数（中文约 1.6 字符/token，保守）
 _embed_lock = asyncio.Lock()      # 全局串行闸：多任务共享限速配额，避免互相挤占
 _last_embed_request_at = 0.0
@@ -126,11 +127,11 @@ async def reload_config() -> None:
 
 
 async def _post_with_retry(client: httpx.AsyncClient, path: str, payload: dict,
-                           max_retries: int = 6) -> httpx.Response:
+                           max_retries: int = 10, max_wait: float = 60.0) -> httpx.Response:
     """带限流重试的 POST：429 时按 retry-after 或指数退避等待后重试。
 
-    重试序列 1s→2s→4s→8s→16s→30s（上限 30s），6 次重试累计可等待约 1 分钟，
-    足以熬过 Voyage 免费层 3 RPM 之类的分钟级限流窗口。
+    重试序列 1s→2s→4s→8s→16s→32s→60s（上限 max_wait），重试次数可配，
+    足以跨过长文档分批向量化时的多次限流窗口，避免大文档被 429 中断。
     """
     delay = 1.0
     resp: httpx.Response | None = None
@@ -143,21 +144,46 @@ async def _post_with_retry(client: httpx.AsyncClient, path: str, payload: dict,
             resp.raise_for_status()
         retry_after = resp.headers.get("retry-after")
         wait = float(retry_after) if retry_after else delay
-        wait = min(wait, 30.0)
-        print(f"[ark_client] 429 限流，{attempt + 1}/{max_retries} 次重试，等待 {wait:.1f}s", flush=True)
+        wait = min(wait, max_wait)
+        print(f"[ark_client] 429 限流，{attempt + 1}/{max_retries} 次重试，等待 {wait:.0f}s", flush=True)
         await asyncio.sleep(wait)
-        delay = min(delay * 2, 30.0)
+        delay = min(delay * 2, max_wait)
     return resp
 
 
 def _batch_interval(tokens: int) -> float:
-    """按 rpm / tpm 限速配置计算该批次请求前需等待的秒数。"""
+    """按 rpm / tpm 限速配置计算该批次请求前需等待的秒数。
+
+    tpm 间隔乘以安全余量，实际限速低于限额，避免滑窗边界触发 429。
+    """
     intervals = []
     if EMBEDDING_RPM:
         intervals.append(60.0 / EMBEDDING_RPM)
     if EMBEDDING_TPM and tokens > 0:
-        intervals.append(tokens / EMBEDDING_TPM * 60.0)
+        intervals.append(tokens / EMBEDDING_TPM * 60.0 * _TPM_SAFETY_FACTOR)
     return max(intervals) if intervals else 0.0
+
+
+async def _embed_batch_with_patience(client: httpx.AsyncClient, batch: list[str]) -> httpx.Response:
+    """对单个批次做极有耐心的重试。
+
+    两轮策略：第一轮标准重试（10 次/60s），第二轮更长退避（6 次/120s）。
+    单批持续失败不会立即抛错，给足时间等限流窗口过去，避免拖垮整个长文档。
+    """
+    payload = {"model": EMBEDDING_MODEL, "input": batch}
+    rounds = [(10, 60.0), (6, 120.0)]
+    for round_idx, (max_retries, max_wait) in enumerate(rounds):
+        try:
+            return await _post_with_retry(client, "/embeddings", payload,
+                                          max_retries=max_retries, max_wait=max_wait)
+        except Exception as exc:  # noqa: BLE001
+            wait = 120.0 if round_idx == 0 else 240.0
+            print(
+                f"[ark_client] 批次 embedding 第 {round_idx + 1} 轮重试耗尽，{wait:.0f}s 后进入下一轮: {str(exc)[:200]}",
+                flush=True,
+            )
+            await asyncio.sleep(wait)
+    raise RuntimeError("embedding 批次重试彻底耗尽，服务持续限流或不可用")
 
 
 def _split_batches(texts: list[str]) -> list[tuple[list[str], int]]:
@@ -216,10 +242,9 @@ async def embed(texts: list[str]) -> list[list[float]]:
                     await asyncio.sleep(wait)
 
             # 注：不传 encoding_format（OpenAI 默认即 float；Voyage 等服务不认识该参数）
-            resp = await _post_with_retry(
-                get_embedding_client(),
-                "/embeddings",
-                {"model": EMBEDDING_MODEL, "input": batch},
+            # 用极有耐心的批次重试，单批 429 不拖垮整个长文档
+            resp = await _embed_batch_with_patience(
+                get_embedding_client(), batch
             )
             _last_embed_request_at = time.monotonic()
             data = resp.json()["data"]

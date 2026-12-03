@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "huaweicloud-devkit": {
+      "command": "node",
+      "args": [
+        "/Users/movingj/.codeartsdoer/huaweicloud-plugins/src/mcp-server.mjs"
+      ],
+      "env": {
+        "HUAWEICLOUD_AGENT_TOOLKIT_MODE": "local"
+      },
+      "timeout": 300000,
+      "enabled": true
+    }
+  }
+}

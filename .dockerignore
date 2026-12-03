@@ -1,0 +1,31 @@
+# 版本控制与虚拟环境
+.git
+.gitignore
+.venv/
+venv/
+
+# 前端（Vercel/静态托管独立部署，不进后端镜像）
+frontend/
+
+# 密钥与运行时数据（用环境变量 / 挂载卷处理，不打进镜像）
+.env
+logs/
+*.log
+backend/logs/
+backend/milvus_demo.db/
+backend/milvus_demo.db
+backend/uploads/
+debug_*.png
+test_*.png
+
+# Python 缓存
+__pycache__/
+**/__pycache__/
+*.pyc
+backend/src/my_cdp_mcp.egg-info/
+*.egg-info/
+
+# Docker 自身
+Dockerfile
+.dockerignore
+docker-compose.yml

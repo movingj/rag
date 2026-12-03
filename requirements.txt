@@ -1,11 +1,22 @@
-fastapi>=0.115
-uvicorn[standard]>=0.30
+# ---------------------------------------------------------------------------
+# Vercel 部署用「核心依赖」——必须严格控制在 Serverless 函数 250MB 上限内
+#
+# 刻意排除的重型依赖（见 requirements-local.txt）：
+#   - milvus-lite  → 连带 pyarrow/pandas/faiss/shapely，约 240MB；且嵌入式数据库
+#                    依赖本地可写磁盘，Serverless 环境根本无法运行
+#   - rapidocr-onnxruntime → 连带 onnxruntime/opencv，约 220MB；扫描件 OCR 放到
+#                    本地/容器部署时启用
+#
+# 向量库请使用远程服务（Zilliz Cloud / 自建 Milvus），通过 RAG_MILVUS_URI 指定；
+# 未配置时在 Serverless 上自动降级为内存向量库。
+# ---------------------------------------------------------------------------
+fastapi>=0.115,<1.0
+uvicorn>=0.30
 httpx>=0.27
 python-dotenv>=1.0
 numpy>=2.0
-pymilvus>=2.5
-milvus-lite>=2.4
+# pymilvus >=3.0 起 milvus-lite 变成可选 extra，不再被动安装；只保留 gRPC 客户端
+pymilvus>=3.0,<4
 pdfplumber>=0.11
 python-docx>=1.1
 python-multipart>=0.0.9
-rapidocr-onnxruntime>=1.4

@@ -46,9 +46,9 @@ if [ ! -d .venv ]; then
   echo "[init] 创建 Python 虚拟环境..."
   uv venv
 fi
-if ! .venv/bin/python -c "import fastapi, pymilvus, pdfplumber" 2>/dev/null; then
-  echo "[init] 安装 Python 依赖..."
-  uv pip install -r requirements.txt
+if ! .venv/bin/python -c "import fastapi, pymilvus, pdfplumber, milvus_lite" 2>/dev/null; then
+  echo "[init] 安装 Python 依赖（本地全功能：含 milvus-lite 与 OCR）..."
+  uv pip install -r requirements-local.txt
 fi
 
 # ---------- 前端 ----------

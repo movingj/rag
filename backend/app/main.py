@@ -1,6 +1,8 @@
 import json
 import os
+import tempfile
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 import httpx
 from dotenv import load_dotenv
@@ -8,6 +10,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from . import ark_client
@@ -17,12 +20,46 @@ from .rag import VectorStore, answer
 from .tasks import import_manager
 
 
+def is_serverless() -> bool:
+    """是否运行在 Serverless 平台（Vercel / AWS Lambda 等）。
+
+    Serverless 的关键约束：只读文件系统（仅 /tmp 可写）、实例随时被回收、
+    请求结束后后台任务不再获得 CPU。存储与上传路径都要据此适配。
+    """
+    return bool(os.getenv("VERCEL") or os.getenv("AWS_LAMBDA_FUNCTION_NAME"))
+
+
 def create_store():
-    backend = os.getenv("VECTOR_BACKEND", "milvus").lower()
+    """按环境变量选择向量存储后端，并为 Serverless 做安全降级。
+
+    优先级：
+    1. VECTOR_BACKEND 显式指定（milvus / memory）
+    2. 配置了 RAG_MILVUS_URI → milvus
+    3. Serverless 环境且未配置远程 Milvus → memory（嵌入式库无法运行）
+    4. 其他（本地/容器）→ milvus（milvus-lite 落盘）
+    """
+    backend = (os.getenv("VECTOR_BACKEND") or "").strip().lower()
+    uri = (os.getenv("RAG_MILVUS_URI") or "").strip()
+
+    if not backend:
+        if uri:
+            backend = "milvus"
+        else:
+            backend = "memory" if is_serverless() else "milvus"
+
     if backend == "milvus":
         from .milvus_store import MilvusStore
 
-        return MilvusStore()
+        try:
+            return MilvusStore()
+        except RuntimeError as exc:
+            # Serverless 上不因为存储配置缺失就整站起不来：降级为内存库并大声告警，
+            # 让 /healthz 能明确告知「数据不持久」，而不是给一个看不懂的 500。
+            if not is_serverless():
+                raise
+            print(f"[store] 向量库初始化失败，降级为内存后端（数据不持久）: {exc}", flush=True)
+            return VectorStore()
+
     return VectorStore()
 
 
@@ -39,6 +76,17 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="RAG Demo (Volcengine Ark)", lifespan=lifespan)
+
+# 允许前端跨域调用（同源部署时该配置不生效，前后端分离部署时按需收紧 CORS_ORIGINS）
+_origins = [o.strip() for o in (os.getenv("CORS_ORIGINS") or "*").split(",") if o.strip()]
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_origins or ["*"],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
 
 
 class IngestRequest(BaseModel):
@@ -147,10 +195,115 @@ async def create_import(
         raise HTTPException(status_code=422, detail="chunk_overlap 必须小于 chunk_size")
 
     task = import_manager.create(file.filename or "unknown", len(data))
-    import_manager.start(
-        task.id,
-        lambda tid: _run_import(tid, data, file.filename or "unknown", chunk, chunk_size, chunk_overlap),
-    )
+    runner = lambda tid: _run_import(tid, data, file.filename or "unknown", chunk, chunk_size, chunk_overlap)
+    if is_serverless():
+        # Serverless 无法在响应后继续跑后台任务，改为请求内同步完成
+        await import_manager.run_inline(task.id, runner)
+    else:
+        import_manager.start(task.id, runner)
+    return task.to_dict()
+
+
+# 分片上传落盘目录。本地/容器默认 backend/uploads（可挂卷持久化）；
+# Serverless 平台只有 /tmp 可写且实例间不共享，因此切换到临时目录。
+def _resolve_upload_dir() -> Path:
+    override = os.getenv("RAG_UPLOAD_DIR")
+    if override:
+        return Path(override)
+    if is_serverless():
+        return Path(tempfile.gettempdir()) / "rag-uploads"
+    return Path(__file__).resolve().parent.parent / "uploads"
+
+
+_UPLOAD_DIR = _resolve_upload_dir()
+
+
+def _chunk_params(chunk: bool, chunk_size: int, chunk_overlap: int):
+    if chunk and chunk_overlap >= chunk_size:
+        raise HTTPException(status_code=422, detail="chunk_overlap 必须小于 chunk_size")
+    return chunk, chunk_size, chunk_overlap
+
+
+@app.post("/imports/upload-chunk")
+async def upload_import_chunk(
+    file: UploadFile = File(...),
+    task_id: str = Form(...),
+    chunk_index: int = Form(0),
+    total_chunks: int = Form(1),
+    filename: str = Form(""),
+):
+    """接收一个文件分片，落盘到 uploads/{task_id}/，返回已接收进度。
+
+    前端按 512KB 切片顺序上传，最后一个分片或显式调用 complete 后合并入库。
+    """
+    if total_chunks < 1 or chunk_index < 0 or chunk_index >= total_chunks:
+        raise HTTPException(status_code=422, detail="分片序号非法")
+
+    task_dir = _UPLOAD_DIR / task_id
+    task_dir.mkdir(parents=True, exist_ok=True)
+
+    # 首个分片记录文件名
+    if chunk_index == 0 and filename:
+        (task_dir / "meta.json").write_text(
+            json.dumps({"filename": filename, "total_chunks": total_chunks}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+
+    data = await file.read()
+    (task_dir / f"{chunk_index:05d}.part").write_bytes(data)
+
+    received = len(list(task_dir.glob("*.part")))
+    return {
+        "task_id": task_id,
+        "received": received,
+        "total": total_chunks,
+        "is_last": chunk_index == total_chunks - 1,
+    }
+
+
+@app.post("/imports/{task_id}/complete")
+async def complete_chunked_import(
+    task_id: str,
+    chunk: bool = Form(True),
+    chunk_size: int = Form(500),
+    chunk_overlap: int = Form(50),
+):
+    """合并已上传的分片，创建导入任务并异步执行解析与向量化。"""
+    task_dir = _UPLOAD_DIR / task_id
+    parts = sorted(task_dir.glob("*.part"))
+    if not parts:
+        raise HTTPException(status_code=404, detail="未找到已上传的分片，请重新上传")
+
+    chunk, chunk_size, chunk_overlap = _chunk_params(chunk, chunk_size, chunk_overlap)
+
+    meta_path = task_dir / "meta.json"
+    filename = "unknown"
+    if meta_path.is_file():
+        filename = json.loads(meta_path.read_text(encoding="utf-8")).get("filename", "unknown")
+
+    data = b"".join(p.read_bytes() for p in parts)
+    if not data:
+        raise HTTPException(status_code=422, detail="合并后文件为空")
+    if len(data) > 50 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="文件超过 50MB 限制")
+
+    task = import_manager.create(filename or "unknown", len(data))
+    runner = lambda tid: _run_import(tid, data, filename or "unknown", chunk, chunk_size, chunk_overlap)
+
+    # 清理分片目录，腾出空间（先清理，避免同步执行期间占用磁盘）
+    for p in parts:
+        p.unlink()
+    meta_path.unlink(missing_ok=True)
+    try:
+        task_dir.rmdir()
+    except OSError:
+        pass
+
+    if is_serverless():
+        await import_manager.run_inline(task.id, runner)
+    else:
+        import_manager.start(task.id, runner)
+
     return task.to_dict()
 
 
@@ -213,7 +366,13 @@ async def stats():
 
 @app.get("/healthz")
 async def healthz():
-    return {"status": "ok"}
+    """健康检查：同时暴露存储后端，便于判断数据是否会持久化。"""
+    return {
+        "status": "ok",
+        "vector_backend": getattr(store, "backend_name", "unknown"),
+        "persistent": getattr(store, "is_persistent", False),
+        "serverless": is_serverless(),
+    }
 
 
 # ---------------------------------------------------------------------- #
@@ -303,9 +462,22 @@ async def update_config(payload: ApiConfigPayload):
         "embedding": merge("embedding", payload.embedding, raw.get("embedding", {}) if isinstance(raw, dict) else {}),
     }
 
-    ark_client._CONFIG_PATH.write_text(
-        json.dumps(merged, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
+    try:
+        ark_client._CONFIG_PATH.write_text(
+            json.dumps(merged, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+    except OSError as exc:
+        # Vercel 等平台的代码目录是只读的，config.json 无法落盘。
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "当前部署环境为只读文件系统，无法写入 config.json。"
+                "请改用环境变量配置：ARK_CHAT_BASE_URL / ARK_CHAT_API_KEY / ARK_CHAT_MODEL "
+                "与 ARK_EMBEDDING_BASE_URL / ARK_EMBEDDING_API_KEY / ARK_EMBEDDING_MODEL。"
+                f"（{type(exc).__name__}: {exc}）"
+            ),
+        ) from exc
+
     await ark_client.reload_config()
     return {"status": "saved", "config": _config_view(merged)}
 

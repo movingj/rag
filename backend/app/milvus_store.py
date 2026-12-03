@@ -5,18 +5,51 @@
 """
 
 import asyncio
+import importlib.util
 import os
 
 from pymilvus import DataType, MilvusClient
 
 from . import ark_client
 
+_REMOTE_SCHEMES = ("http://", "https://", "tcp://", "grpc://")
+
+
+def is_remote_uri(uri: str) -> bool:
+    """判断 Milvus 连接串是否为远程服务（而非 milvus-lite 的本地文件）。"""
+    return uri.strip().lower().startswith(_REMOTE_SCHEMES)
+
+
+def milvus_lite_available() -> bool:
+    """milvus-lite 是否可用（Serverless 精简依赖中刻意不安装）。"""
+    return importlib.util.find_spec("milvus_lite") is not None
+
 
 class MilvusStore:
+    backend_name = "milvus"
+    is_persistent = True
+
     def __init__(self):
         uri = os.getenv("RAG_MILVUS_URI", "./milvus_demo.db")
+        if not is_remote_uri(uri) and not milvus_lite_available():
+            # 明确报错，而不是让 pymilvus 抛一句难以定位的 ImportError：
+            # 本地文件模式强依赖 milvus-lite，Serverless 平台既不装该依赖，
+            # 也没有可持久化的可写磁盘。
+            raise RuntimeError(
+                f"RAG_MILVUS_URI={uri!r} 指向本地文件，但当前环境未安装 milvus-lite。"
+                "在 Vercel 等 Serverless 平台请改用远程 Milvus/Zilliz（如 "
+                "RAG_MILVUS_URI=https://xxx.zillizcloud.com），或将 VECTOR_BACKEND 设为 memory。"
+            )
         self._collection = os.getenv("MILVUS_COLLECTION", "rag_docs")
-        self._client = MilvusClient(uri=uri)
+        # keepalive 参数：拉长 ping 间隔，避免长导入时 gRPC 服务端以
+        # "too_many_pings" GOAWAY 掐断连接、导致后端进程退出。
+        grpc_options = [
+            ("grpc.keepalive_time_ms", 3600000),       # 1 小时才发一次 keepalive
+            ("grpc.keepalive_timeout_ms", 60000),
+            ("grpc.keepalive_permit_without_calls", 1),
+            ("grpc.max_pings_without_data", 0),
+        ]
+        self._client = MilvusClient(uri=uri, grpc_options=grpc_options)
 
     def _exists(self) -> bool:
         return self._client.has_collection(self._collection)

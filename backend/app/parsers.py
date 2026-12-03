@@ -8,7 +8,9 @@
 """
 
 import asyncio
+import importlib.util
 import io
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -18,11 +20,26 @@ SUPPORTED_EXTENSIONS = {".pdf", ".docx", ".doc", ".txt", ".md"}
 _ocr_engine = None
 
 
+def ocr_available() -> bool:
+    """OCR 依赖是否已安装（Vercel 精简依赖包中不包含，用于优雅降级）。
+
+    用 find_spec 判断而不是直接 import：避免在未安装时触发昂贵/失败的导入，
+    也避免把 onnxruntime 的初始化开销带到每次请求。
+    """
+    return importlib.util.find_spec("rapidocr_onnxruntime") is not None
+
+
 def _get_ocr():
     """RapidOCR 懒加载单例（首次调用加载 ONNX 模型，约需几秒）。"""
     global _ocr_engine
     if _ocr_engine is None:
-        from rapidocr_onnxruntime import RapidOCR
+        try:
+            from rapidocr_onnxruntime import RapidOCR
+        except ImportError as exc:  # pragma: no cover - 取决于部署环境
+            raise ValueError(
+                "当前部署未安装 OCR 依赖（rapidocr-onnxruntime），无法识别扫描件 PDF。"
+                "请改用带文本层的 PDF，或在本地/容器环境（安装 requirements-local.txt）中导入。"
+            ) from exc
 
         _ocr_engine = RapidOCR()
     return _ocr_engine
@@ -58,13 +75,17 @@ def parse_pdf(data: bytes, ocr: bool = True) -> str:
 
     parts = []
     ocr_pages = []
+    skipped_ocr_pages = []
     with pdfplumber.open(io.BytesIO(data)) as pdf:
         for page_no, page in enumerate(pdf.pages, start=1):
             text = page.extract_text() or ""
             if text.strip():
                 parts.append(text)
             elif ocr:
-                ocr_pages.append(page_no)
+                if ocr_available():
+                    ocr_pages.append(page_no)
+                else:
+                    skipped_ocr_pages.append(page_no)
             for table in page.extract_tables():
                 table_text = _table_to_text(table)
                 if table_text.strip():
@@ -73,6 +94,14 @@ def parse_pdf(data: bytes, ocr: bool = True) -> str:
         for page_no, text in _ocr_pdf_pages(data, ocr_pages).items():
             if text.strip():
                 parts.append(f"[第{page_no}页 OCR]\n{text}")
+    if skipped_ocr_pages and not any(p.strip() for p in parts):
+        # 整份文档都是扫描件，而当前部署没有 OCR 能力：给出可执行的提示，
+        # 而不是让上层只报一句「未解析出文本内容」。
+        raise ValueError(
+            f"第 {len(skipped_ocr_pages)} 页均为无文本层的扫描件，"
+            "而当前部署未启用 OCR（rapidocr-onnxruntime）。"
+            "请改用带文本层的 PDF，或在本地/容器环境（requirements-local.txt）中导入。"
+        )
     return "\n\n".join(parts)
 
 
@@ -98,6 +127,13 @@ def parse_docx(data: bytes) -> str:
 
 
 def parse_doc(data: bytes) -> str:
+    # .doc 老式二进制格式没有纯 Python 解析器，历史上借用 macOS 自带 textutil。
+    # Linux / Serverless 环境没有该命令，这里提前给出可执行的替代方案提示。
+    if shutil.which("textutil") is None:
+        raise ValueError(
+            ".doc（老式 Word 二进制格式）解析依赖 macOS 的 textutil，当前部署环境不可用。"
+            "请先将文件另存为 .docx 或 PDF 再导入。"
+        )
     with tempfile.TemporaryDirectory() as tmpdir:
         src = Path(tmpdir) / "input.doc"
         src.write_bytes(data)

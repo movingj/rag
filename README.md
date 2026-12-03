@@ -28,8 +28,8 @@
 
 ```bash
 uv venv && source .venv/bin/activate
-uv pip install -r requirements.txt
-uvicorn app.main:app --host 0.0.0.0 --port 8000
+uv pip install -r requirements-local.txt   # 本地全功能依赖（含 milvus-lite 与 OCR）
+uvicorn backend.app.main:app --host 0.0.0.0 --port 8000
 ```
 
 配置在 `.env`（`ARK_API_KEY`、`ARK_BASE_URL`、模型名）。
@@ -119,6 +119,21 @@ python benchmark.py --endpoint /healthz --mode rps --rps 200 --duration 15
 - 瓶颈不在 FastAPI（单机数百 QPS 无压力），而在远程模型调用：Ark coding plan 的 embedding 有较低 RPM 限制，持续高速请求会返回 429。
 - 已内置 429 指数退避重试（`ark_client.py`）和查询向量 LRU 缓存（`rag.py`，`EMBED_CACHE_SIZE` 可调），重复问题直接命中缓存。
 - 生产建议：embedding 批量/缓存、请求队列 + 限流（信号量控制对 Ark 的并发）、多 worker（`uvicorn --workers N`）。
+
+## 部署到 Vercel
+
+Vercel 的 Python 函数包上限为 **500MB**（且默认不做 tree-shaking），而本地全功能依赖装完约 **604MB**，
+直接部署会报「文件超出大小」。仓库已按平台拆分配置：
+
+| 文件 | 用途 |
+| --- | --- |
+| `requirements.txt` | Vercel 精简依赖（不含 milvus-lite / OCR），实测 271MB |
+| `requirements-local.txt` | 本地与容器全功能依赖（`start.sh`、`Dockerfile` 使用） |
+| `app.py` | Vercel 函数入口，负责剥掉前端的 `/api` 前缀 |
+| `vercel.json` | 函数内存/超时与打包排除规则 |
+| `.vercelignore` | 排除 `.venv`、`node_modules`、本地数据库与密钥 |
+
+完整步骤、环境变量与能力降级说明见 [DEPLOY-VERCEL.md](./DEPLOY-VERCEL.md)。
 
 ## 后续演进
 
