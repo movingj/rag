@@ -22,6 +22,13 @@ def _client(kind: str) -> httpx.AsyncClient:
     base_url, api_key, attr = mapping[kind]
     if not base_url:
         raise RuntimeError(f"未配置 {kind} 的 base_url")
+    # httpx 只报 "Request URL is missing an 'http://' or 'https://' protocol"，
+    # 看不出是哪个变量填错了，这里提前给出可定位的错误。
+    if not base_url.startswith(("http://", "https://")):
+        raise RuntimeError(
+            f"{kind} 的 base_url 缺少协议头：{base_url!r}。"
+            "应为 https:// 开头的完整地址，例如 https://api.example.com/v1"
+        )
     existing = {"chat": _chat_client, "embed": _embed_client, "rerank": _rerank_client}[kind]
     if existing is None:
         client = httpx.AsyncClient(

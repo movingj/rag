@@ -47,7 +47,14 @@ ENV_FILE = _env_name
 
 
 def get(name: str, default: str = "") -> str:
-    return os.getenv(name, default) or default
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    value = raw.strip()
+    # 从 Vercel 面板或 .env 粘贴时容易带上成对引号，导致 URL 解析失败
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+        value = value[1:-1].strip()
+    return value or default
 
 
 DATABASE_URL = get("DATABASE_URL")

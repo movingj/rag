@@ -53,6 +53,11 @@ class QueryRequest(BaseModel):
     top_k: int = 3
 
 
+def _reason(exc: Exception) -> str:
+    """httpx 的超时类异常 str() 为空，退化为类型名，避免前端只看到空错误。"""
+    return str(exc) or type(exc).__name__
+
+
 def _check_size(data: bytes) -> None:
     if not data:
         raise HTTPException(status_code=422, detail="文件为空")
@@ -62,10 +67,20 @@ def _check_size(data: bytes) -> None:
 
 @app.get("/healthz")
 async def healthz():
+    def url_ok(url: str) -> bool:
+        return url.startswith(("http://", "https://"))
+
     return {
         "status": "ok",
         "store": type(state.store).__name__,
         "ocr": parsers.ocr_available(),
+        # 只暴露布尔状态，不回显地址，便于部署后快速定位环境变量是否生效
+        "config": {
+            "chat_base_url": url_ok(settings.CHAT_BASE_URL),
+            "embedding_base_url": url_ok(settings.EMBEDDING_BASE_URL),
+            "embedding_dim": settings.EMBEDDING_DIM,
+            "ingest_mode": settings.INGEST_MODE,
+        },
     }
 
 
@@ -74,7 +89,7 @@ async def ingest(req: IngestRequest):
     try:
         doc_id, count = await rag.ingest_texts(state.store, req.texts)
     except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=502, detail=f"embedding failed: {exc}") from exc
+        raise HTTPException(status_code=502, detail=f"embedding failed: {_reason(exc)}") from exc
     return {"id": doc_id, "chunks": count, "total_docs": state.store.count_documents()}
 
 
@@ -96,7 +111,7 @@ async def ingest_file(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:  # noqa: BLE001
         state.store.update_document(doc_id, "failed", 0, str(exc))
-        raise HTTPException(status_code=502, detail=f"导入失败: {exc}") from exc
+        raise HTTPException(status_code=502, detail=f"导入失败: {_reason(exc)}") from exc
     return {
         "id": doc_id,
         "chunks": count,
@@ -140,7 +155,7 @@ async def create_import(
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         except Exception as exc:  # noqa: BLE001
             state.store.update_document(doc_id, "failed", 0, str(exc))
-            raise HTTPException(status_code=502, detail=f"导入失败: {exc}") from exc
+            raise HTTPException(status_code=502, detail=f"导入失败: {_reason(exc)}") from exc
         return {
             "task_id": doc_id,
             "status": "ready",
@@ -178,7 +193,7 @@ async def query(req: QueryRequest):
     try:
         return await rag.answer(state.store, req.question, req.top_k)
     except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=502, detail=f"query failed: {exc}") from exc
+        raise HTTPException(status_code=502, detail=f"query failed: {_reason(exc)}") from exc
 
 
 @app.get("/retrieve")
@@ -186,7 +201,7 @@ async def retrieve(q: str, top_k: int = 3):
     try:
         return {"hits": await rag.retrieve(state.store, q, top_k)}
     except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=502, detail=f"retrieve failed: {exc}") from exc
+        raise HTTPException(status_code=502, detail=f"retrieve failed: {_reason(exc)}") from exc
 
 
 @app.get("/documents")
