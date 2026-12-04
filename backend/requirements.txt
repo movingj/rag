@@ -1,17 +1,20 @@
-# ---------------------------------------------------------------------------
-# Vercel 精简依赖（Root Directory = backend 时，Vercel 读取的就是本文件）
-# 与仓库根目录 requirements.txt 保持一致：不含 milvus-lite / OCR，
-# 实测装完约 271MB，低于 Vercel 函数包 500MB 上限。
-#
-# 本地开发与容器构建请用 requirements-local.txt（含 milvus-lite 与扫描件 OCR）。
-# ---------------------------------------------------------------------------
+# 演示项目：所有依赖装进容器镜像，不受 Vercel Python 函数 500MB 包限制。
 fastapi>=0.115,<1.0
 uvicorn>=0.30
 httpx>=0.27
 python-dotenv>=1.0
 numpy>=2.0
-# pymilvus >=3.0 起 milvus-lite 变成可选 extra，不再被动安装
-pymilvus>=3.0,<4
 pdfplumber>=0.11
 python-docx>=1.1
 python-multipart>=0.0.9
+
+# 持久化与混合检索（Neon Postgres + pgvector + 全文索引）
+SQLAlchemy>=2.0
+pgvector>=0.3
+psycopg[binary]>=3.1
+
+# 扫描件 OCR
+rapidocr-onnxruntime>=1.2,<1.3
+
+# 异步导入（Vercel Queues push 消费者）
+vercel-queue>=0.1

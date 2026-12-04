@@ -1,147 +1,204 @@
-# RAG Demo (FastAPI + 火山方舟)
+# RAG 知识库演示
 
-最小可运行的 RAG 知识库 demo：FastAPI 提供接口，火山方舟（Ark）提供 Embedding 与对话模型，向量存储默认使用 **Milvus Lite**（嵌入式、持久化、无需 Docker），可通过环境变量切换回内存 numpy 实现。
+一个精简的 RAG 演示项目：FastAPI 后端 + React 前端，支持扫描件 OCR、异步导入、向量持久化和混合检索与重排。
 
-## 结构
+## 本地启动
 
-- `app/main.py` — FastAPI 入口：`/ingest` 写入（支持切分）、`/query` RAG 问答、`/retrieve` 纯检索、`/documents` 列表/删除、`/stats`、`/healthz`
-- `app/rag.py` — 内存向量库 + RAG 编排
-- `app/milvus_store.py` — Milvus 向量存储（COSINE 索引、AUTOINDEX、持久化）
-- `app/chunking.py` — 文档切分（句子边界优先 + 重叠）
-- `app/parsers.py` — 多格式文档解析（PDF 正文+表格 / DOCX 段落+表格 / DOC / TXT / MD）
-- `app/tasks.py` — 导入任务管理（异步执行、状态跟踪、取消）
-- `app/ark_client.py` — Ark API 客户端（OpenAI 兼容协议）
-- `seed_docs.py` — 写入示例文档
-- `benchmark.py` — 高并发压测（QPS / P99 / 错误率）
+### 1. 启动本地 BGE Embedding 服务（本地开发推荐）
 
-## 启动
+```bash
+./embedding/start.sh
+```
 
-一键启动（后端 8000 + 前端 5173，自动检查依赖，Ctrl+C 同时停止）：
+首次启动会下载 `BAAI/bge-small-zh-v1.5` 和 torch，并自动创建 `.venv-embedding`。
+服务地址：<http://127.0.0.1:8081/v1/embeddings>，健康检查：<http://127.0.0.1:8081/healthz>。
+
+模型输出 **512 维**。服务会校验 `Authorization: Bearer $ARK_EMBEDDING_API_KEY`（启动脚本自动从 `.env` 读取），`/healthz`、`/docs` 放行；key 留空则不校验，仅建议本机直连时使用。
+
+脚本会自动检测本地模型缓存：已缓存则离线加载（避免代理把 HuggingFace 请求劫持成 502）；首次运行自动走 `hf-mirror` 镜像下载。如需强制重新下载：
+
+```bash
+HF_HUB_OFFLINE=0 HF_ENDPOINT=https://hf-mirror.com ./embedding/start.sh
+```
+
+### 2. 启动本地 Postgres（Docker，用于持久化）
+
+不启动也能跑（会自动降级内存库，重启丢数据）。需要持久化时：
+
+```bash
+docker run -d --name rag-postgres \
+  -e POSTGRES_USER=rag -e POSTGRES_PASSWORD=ragpass -e POSTGRES_DB=ragdemo \
+  -p 5432:5432 -v rag-pgdata:/var/lib/postgresql/data \
+  pgvector/pgvector:pg16
+```
+
+容器已创建过的话，之后只需 `docker start rag-postgres` / `docker stop rag-postgres`。
+表结构由后端首次连接时自动创建：`vector` 扩展、`documents`、`chunks(embedding vector(512), tsv)`，以及 HNSW 与 GIN 索引。
+
+### 3. 复制 `.env.example` 为 `.env`，关键配置如下
+
+```txt
+DATABASE_URL=postgresql://rag:ragpass@127.0.0.1:5432/ragdemo
+ARK_EMBEDDING_BASE_URL=http://127.0.0.1:8081/v1
+ARK_EMBEDDING_API_KEY=local
+ARK_EMBEDDING_MODEL=BAAI/bge-small-zh-v1.5
+EMBEDDING_DIM=512
+EMBEDDING_USE_INPUT_TYPE=true
+```
+
+`EMBEDDING_USE_INPUT_TYPE=true` 会让后端在检索时给 BGE 的 query 加检索指令，文档入库则不加。
+
+### 4. 启动后端与前端
 
 ```bash
 ./start.sh
 ```
 
-停止服务：`./start.sh stop`。若启动时报端口占用，说明服务已在运行，可先 stop 再启动。
+后端地址：<http://localhost:8000>（接口文档 `/docs`）。
+前端地址：<http://localhost:5173>（React + Vite + Ant Design，`/api` 由 Vite 代理到后端）。
 
-或分别手动启动：
+`/healthz` 返回 `"store":"PgStore"` 表示已连上 Postgres；返回 `"store":"MemoryStore"` 表示降级内存库，重启后数据丢失。`DATABASE_URL` 支持 `postgres://` 与 `postgresql://` 写法，后端会统一改用 psycopg3 驱动。本地回环地址已自动加入 `NO_PROXY`，避免代理劫持本机服务调用。
 
-```bash
-uv venv && source .venv/bin/activate
-uv pip install -r requirements-local.txt   # 本地全功能依赖（含 milvus-lite 与 OCR）
-uvicorn backend.app.main:app --host 0.0.0.0 --port 8000
-```
+后端依赖安装：`.venv/bin/python -m pip install -r requirements.txt`（`start.sh` 会自动检查并用 pip 安装，不再依赖 uv）。
 
-配置在 `.env`（`ARK_API_KEY`、`ARK_BASE_URL`、模型名）。
+## 切换配置文件
 
-向量存储配置：
+配置由环境变量 `APP_ENV` 决定，`start.sh` 与后端 `settings.py` 用同一套映射：
 
-- `VECTOR_BACKEND=milvus`（默认）/ `memory`（内存 numpy，重启丢失）
-- `RAG_MILVUS_URI=./milvus_demo.db`（Milvus Lite 本地文件；也可填 `http://localhost:19530` 连接独立 Milvus 服务。注意不要用 `MILVUS_URI` 变量名，会与 pymilvus 内置配置冲突）
-- `MILVUS_COLLECTION=rag_docs`（集合名，首次写入时按向量维度自动建表）
-
-## 前端（React + Ant Design）
+| `APP_ENV` | 加载文件 | 典型用途 |
+| --- | --- | --- |
+| `local`（默认） | `.env` | 本地 Docker Postgres + 本地 BGE |
+| `remote` / `staging` | `.env.remote` | 远程/预发（Neon + Funnel） |
+| `production` / `prod` | `.env.production` | 生产（Vercel 上不建文件，靠平台注入） |
+| 其他值 | `.env.<APP_ENV>` | 自定义档位 |
 
 ```bash
-cd frontend
-npm install
-npm run dev   # http://localhost:5173，/api 代理到 8000 端口后端
+./start.sh                            # local → .env
+APP_ENV=remote ./start.sh             # → .env.remote
+
+APP_ENV=remote ./embedding/start.sh   # 取同一份文件的鉴权 key
 ```
 
-三个页面：智能问答（答案 + 引用来源 + 耗时）、文档管理（批量写入 + 可选切分 + 文档列表/删除 + 统计）、检索测试（相似度表格）。`npm run build` 产出静态文件。
+**优先级：`--env-file` > `ENV_FILE` > `APP_ENV` > 默认 `.env`。**
 
-## 文档管理 API
+- `ENV_FILE=.env.remote` 可直接指定文件名，跳过档位映射
+- `--env-file <path>` 只影响这一次启动
+- 单个变量临时覆盖不用改文件：`INGEST_MODE=inline ./start.sh`（进程环境变量优先于文件）
 
-```bash
-# 列表（分页）
-curl "localhost:8000/documents?limit=100&offset=0"
-# 删除
-curl -X DELETE localhost:8000/documents/1
-# 切分写入（长文自动按句子边界切成 200 字片段，重叠 40 字）
-curl -X POST localhost:8000/ingest -H 'Content-Type: application/json' \
-  -d '{"texts":["长文档……"],"chunk":true,"chunk_size":200,"chunk_overlap":40}'
+启动时会打印实际加载的文件，便于确认：
+
+```
+[profile ] APP_ENV=remote -> .env.remote
 ```
 
-## 文件导入
+文件不存在时的行为：`APP_ENV` 映射出来的文件缺失会**直接报错并列出可用文件**；`ENV_FILE` 显式指定但缺失会**打印警告**后继续用进程环境变量（Vercel 上没有文件是正常的）。
 
-```bash
-# 创建异步导入任务（立即返回任务 ID）
-curl -X POST localhost:8000/imports \
-  -F "file=@report.pdf" -F "chunk=true" -F "chunk_size=500" -F "chunk_overlap=50"
-# 任务列表 / 状态查询 / 取消
-curl localhost:8000/imports
-curl localhost:8000/imports/<task_id>
-curl -X POST localhost:8000/imports/<task_id>/cancel
-```
+> 切到 `.env.remote` 在本地跑时，`DATABASE_URL` 指向 Neon 占位符，`create_store()` 会识别为占位符并降级 `MemoryStore`，`/healthz` 显示 `MemoryStore` 是预期行为。
 
-- 任务状态：pending / processing / completed / failed / cancelled，阶段：parsing / embedding / done
-- PDF：pdfplumber 逐页抽取正文 + 表格（表格转 Markdown 管道格式）
-- 扫描件 PDF：无文本层的页面自动用 pypdfium2 渲染为图片，经 RapidOCR 本地识别（ONNX，中英文，无需外部服务）
-- DOCX：按文档顺序遍历段落与表格，保留表格行列结构
-- DOC：macOS textutil 转换（不保留表格结构）
-- 文件上限 50MB；OCR 首次调用需加载模型（约几秒）
-- 前端文档管理页支持点击/拖拽上传，导入任务列表每 2 秒自动轮询，进行中任务可取消
-- 旧接口 `POST /ingest/file`（同步导入）保留可用
+## 环境变量
 
-## 快速体验
+复制 `.env.example` 并填写：
 
-```bash
-python seed_docs.py
-curl -X POST localhost:8000/query -H 'Content-Type: application/json' -d '{"question":"什么是RAG？"}'
-```
+- `DATABASE_URL`：Postgres 连接串（含 pgvector 扩展）
+- `EMBEDDING_DIM`：向量维度；本地 BGE-small-zh-v1.5 必须是 `512`
+- `ARK_CHAT_*` / `ARK_EMBEDDING_*`：OpenAI 兼容的对话与向量模型
+- `EMBEDDING_USE_INPUT_TYPE`：BGE / Voyage 设 `true`，OpenAI 风格服务设 `false`
+- `RERANK_*`：可选重排 API
+- `INGEST_MODE`：`queue`（投递 Vercel Queues）或 `inline`（请求内处理，容器运行时用）
+- `QUEUE_TOPIC`：Vercel Queues 主题名
 
-## 压测
+## 接口
 
-```bash
-# 框架自身极限（无外部调用）
-python benchmark.py --endpoint /healthz --concurrency 200 --duration 15
-# 检索接口（命中查询向量缓存）
-python benchmark.py --endpoint /retrieve --concurrency 50 --duration 10
-# 检索接口（--unique 绕过缓存，直连 Ark embedding，受其 RPM 限制）
-python benchmark.py --endpoint /retrieve --concurrency 5 --duration 15 --unique
-# 恒定速率
-python benchmark.py --endpoint /healthz --mode rps --rps 200 --duration 15
-```
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/healthz` | 健康检查 |
+| POST | `/ingest` | 写入文本 |
+| POST | `/ingest/file` | 同步导入文件（≤4MB） |
+| POST | `/imports` | 异步导入，返回 `task_id` |
+| GET | `/imports/{task_id}` | 查询导入进度 |
+| POST | `/query` | RAG 问答 |
+| GET | `/retrieve` | 混合检索 + 重排 |
+| GET | `/documents` | 文档列表 |
+| DELETE | `/documents/{id}` | 删除文档 |
+| GET | `/stats` | 统计 |
 
-注意：`/query` 会调用 LLM，压测会消耗 token 且延迟在秒级，建议小并发。
+## Vercel 部署
 
-## 实测数据（M 系列 Mac，本机回环 + Ark 北京）
+`vercel.json` 使用 Services：前端 Vite 站点 + 后端容器镜像，`/api/*` 转发到后端容器。
 
-| 场景 | 并发 | QPS | P99 延迟 | 错误率 |
-| --- | --- | --- | --- | --- |
-| /healthz（框架极限） | 200 | 685 | 1346ms | 0% |
-| /retrieve（缓存命中） | 50 | 669 | 473ms | 0% |
-| /retrieve（无缓存，直连 Ark embedding） | 5 | 6.0 | 3962ms | 8.3%（Ark 429 限流） |
-| /query（完整 RAG，embedding 缓存 + LLM） | 3 | 2.3 | 6466ms | 0% |
+### 1. 先改三个必须项
 
-关键结论：
-
-- 瓶颈不在 FastAPI（单机数百 QPS 无压力），而在远程模型调用：Ark coding plan 的 embedding 有较低 RPM 限制，持续高速请求会返回 429。
-- 已内置 429 指数退避重试（`ark_client.py`）和查询向量 LRU 缓存（`rag.py`，`EMBED_CACHE_SIZE` 可调），重复问题直接命中缓存。
-- 生产建议：embedding 批量/缓存、请求队列 + 限流（信号量控制对 Ark 的并发）、多 worker（`uvicorn --workers N`）。
-
-## 部署到 Vercel
-
-Vercel 的 Python 函数包上限为 **500MB**（且默认不做 tree-shaking），而本地全功能依赖
-在 Vercel Linux 构建中实测 **810.66MB**，直接部署会报 `LAMBDA_SIZE_EXCEEDED`。
-根因是 Vercel 项目的 Root Directory 设为 `backend`，读的是 `backend/requirements.txt`（全量）。
-
-仓库已按平台拆分配置，**两种 Root Directory 都能直接部署**：
-
-| 文件 | 用途 |
+| 项 | 说明 |
 | --- | --- |
-| `requirements.txt` / `backend/requirements.txt` | Vercel 精简依赖（不含 milvus-lite / OCR），实测 271MB |
-| `requirements-local.txt` / `backend/requirements-local.txt` | 本地与容器全功能依赖 |
-| `app.py` / `backend/index.py` | Vercel 函数入口，剥掉前端的 `/api` 前缀 |
-| `vercel.json` / `backend/vercel.json` | 函数超时与打包排除规则 |
-| `.vercelignore` / `backend/.vercelignore` | 排除 `.venv`、`node_modules`、本地数据库与密钥 |
-| `.python-version` / `backend/.python-version` | 固定 Python 3.12 |
+| **Root Directory** | Vercel 项目设置里必须留空（仓库根）。填 `backend` 会让 `services` 配置失效。 |
+| **`DATABASE_URL`** | 必须是公网 Postgres（Neon）。`127.0.0.1` 在容器里指向容器自身，连不上。 |
+| **`INGEST_MODE`** | 设为 `inline`。容器运行时下 Vercel Queues 的 push 消费者是函数，不会向容器推消息。 |
 
-完整步骤、环境变量与能力降级说明见 [DEPLOY-VERCEL.md](./DEPLOY-VERCEL.md)。
+Neon 首次使用需要启用扩展：
 
-## 后续演进
+```sql
+CREATE EXTENSION IF NOT EXISTS vector;
+```
 
-- 向量库：内存 numpy → pgvector / Milvus / OpenSearch
-- 文档切分：chunking + overlap，元数据过滤
-- 缓存：embedding 缓存、答案缓存（Redis）
-- 并发：对 Ark 的出站限流与降级、多 worker 部署
+### 2. 填 `.env.remote`
+
+`vercel.json` 里没有环境变量，全部来自项目设置。生产配置写在 `.env.remote`（已加入 `.gitignore`，不会提交）：
+
+```dotenv
+DATABASE_URL=postgresql://user:password@ep-xxx.region.aws.neon.tech/neondb?sslmode=require
+EMBEDDING_DIM=512
+ARK_EMBEDDING_BASE_URL=https://mac-mini.tail1dd1c.ts.net/embedding/v1
+ARK_EMBEDDING_API_KEY=local
+ARK_EMBEDDING_MODEL=BAAI/bge-small-zh-v1.5
+EMBEDDING_USE_INPUT_TYPE=true
+INGEST_MODE=inline
+```
+
+### 3. 同步到 Vercel
+
+Vercel 不读 `.env.remote`，要用 CLI 推成项目环境变量：
+
+```bash
+npm i -g vercel      # 首次
+vercel link          # 关联项目
+
+./scripts/vercel-env.sh --dry-run   # 先看会推哪些键
+./scripts/vercel-env.sh             # 推到 production + preview
+```
+
+脚本会拦下指向 `127.0.0.1` / `localhost` 的 `DATABASE_URL`，跳过空值，含 `KEY`/`TOKEN`/`SECRET` 的变量按 Secret 存储。也可以在 Dashboard → Settings → Environment Variables 手工配同样的键。
+
+### 4. 部署
+
+推 Git 触发构建（推荐），或本地直发：
+
+```bash
+vercel --prod
+```
+
+后端首次构建要装 OCR 依赖，镜像较大，冷启动偏慢。
+
+### 5. 验证
+
+```bash
+curl -sS https://<your-app>.vercel.app/api/healthz
+# {"status":"ok","store":"PgStore","ocr":true}
+
+curl -sS -X POST https://<your-app>.vercel.app/api/ingest \
+  -H 'Content-Type: application/json' \
+  -d '{"texts":["部署验证文本"]}'
+
+curl -sS -G https://<your-app>.vercel.app/api/retrieve \
+  --data-urlencode 'q=部署验证' --data-urlencode 'top_k=1'
+```
+
+`"store":"MemoryStore"` 说明 `DATABASE_URL` 没生效，数据会随实例回收丢失。
+
+### 部署时的已知限制
+
+- **请求体 4.5MB**：`MAX_FILE_BYTES` 已限制到 4MB，大文件需要拆分或改用对象存储直传。
+- **容器无状态**：文件只存 Postgres 的 `bytea`，不要写本地磁盘。
+- **Embedding 依赖本机**：`.env.remote` 里指向 Tailscale Funnel 时，本机必须常开 `./embedding/start.sh` 且 Funnel 规则存在（`tailscale funnel status` 能看到 `/embedding`）。Funnel 规则丢失会导致线上 404。想彻底解耦，把 Embedding 换成 Voyage / OpenAI 托管服务。
+- **异步导入**：`INGEST_MODE=inline` 下 `/imports` 在请求内完成，语义上不再是异步；文件小（几 MB 内）通常几秒返回。
+
+详细方案见 `docs/RAG-DEMO-PLAN.md`。

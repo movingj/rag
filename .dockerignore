@@ -9,6 +9,7 @@ frontend/
 
 # 密钥与运行时数据（用环境变量 / 挂载卷处理，不打进镜像）
 .env
+.env.*
 logs/
 *.log
 backend/logs/

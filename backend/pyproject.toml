@@ -1,0 +1,8 @@
+[project]
+name = "rag-demo-backend"
+version = "0.1.0"
+requires-python = ">=3.12"
+
+# Vercel Queues push 消费者注册（容器镜像内随代码一起打包）
+[[tool.vercel.subscribers]]
+entrypoint = "queue_tasks"

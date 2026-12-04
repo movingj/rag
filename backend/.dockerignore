@@ -1,6 +1,7 @@
 # 构建上下文为 backend/ 目录时生效：排除密钥、本地数据与缓存
 config.json
 .env
+.env.*
 logs/
 milvus_demo.db/
 milvus_demo.db

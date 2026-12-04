@@ -3,6 +3,7 @@
 
 # ---- Python 虚拟环境与缓存 ----
 .venv/
+.venv-embedding/
 venv/
 env/
 __pycache__/
@@ -32,6 +33,7 @@ logs/
 benchmark.py
 seed_docs.py
 start.sh
+embedding/
 TECHNICAL.md
 *.http
 
@@ -40,4 +42,5 @@ TECHNICAL.md
 Thumbs.db
 
 **/.venv/**
+**/.venv-embedding/**
 **/node_modules/**
