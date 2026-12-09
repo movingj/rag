@@ -1,0 +1,19 @@
+.venv/
+__pycache__/
+*.py[cod]
+.env
+.DS_Store
+
+# 便携版 PostgreSQL 不放在项目内，这里只兜底
+data/
+pgdata/
+
+# 前端
+web/node_modules/
+web/.next/
+web/out/
+web/.env.local
+web/next-env.d.ts
+web/*.tsbuildinfo
+
+.workbuddy-ai

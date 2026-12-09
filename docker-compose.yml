@@ -1,0 +1,552 @@
+# 用于部署的 docker-compose 文件:
+# - FastGPT 端口映射为 3000:3000
+# - 建议修改账密后再运行
+# - 站点域名、Code Sandbox / Agent Sandbox、并发与文档解析等业务配置已迁入管理后台，
+#   首次空库启动会自动导入下方挂载的 /app/projects/app/defaultConfig.json（configs.fastgpt-default-config）
+
+# 系统最高密钥凭证
+x-system-key: &x-system-key '233164f46a71d2c0eba9782df46b11f644aed6d062a1cd9d34247723b419db6e'
+# plugin auth token
+x-plugin-auth-token: &x-plugin-auth-token 'c6aa5b0285768815e88bdfda90c8c9410ab5669a2f14144d7e7c12a6e9a87715'
+# code sandbox token，必须与下方 fastgpt-default-config 中的 subservice.codeSandbox.token 保持一致
+x-code-sandbox-token: &x-code-sandbox-token '2609dcd71ebdb06f7d91fcfff7a5bf0b3452d247ff2b8bbc1aea75981f6c782d'
+# agent sandbox proxy secret，必须与下方 fastgpt-default-config 中的 subservice.agentSandbox.proxy.secret 保持一致，且至少 32 位
+x-agent-sandbox-proxy-secret: &x-agent-sandbox-proxy-secret '1b58a4ed7fe334fb3f8e2e4463d1c309bdf5acf11336663a1b56e8e011d18830'
+# volume manager token，必须与下方 fastgpt-default-config 中的 subservice.agentSandbox.opensandbox.volumeManagerToken 保持一致
+x-volume-manager-auth-token: &x-volume-manager-auth-token '6c86064fd05534f3dec3939811b97e45cd54562f240627e91b7eb4bbfdcfb69f'
+# aiproxy token
+x-aiproxy-token: &x-aiproxy-token 'a52a315d2da707dc4f8cf6634caf7c2736b42bdd57118c52d8ab87e02e96188e'
+x-rustfs-access-key: &x-rustfs-access-key '3990640e83ea09f1eae6'
+x-rustfs-secret-key: &x-rustfs-secret-key 'c73db517e907b088c04c8c07a2a5214a'
+# 数据库连接相关配置
+x-share-db-config: &x-share-db-config
+  MONGODB_URI: mongodb://myusername:b05121621cef63eace5588f232652c9a@fastgpt-mongo:27017/fastgpt?authSource=admin
+  DB_MAX_LINK: 100
+  REDIS_URL: redis://default:0ad227e2b54800277abefbecb1b46be8@fastgpt-redis:6379
+  # @see https://doc.fastgpt.cn/self-host/config/object-storage
+  STORAGE_VENDOR: minio # minio | aws-s3 | cos | oss
+  STORAGE_REGION: us-east-1
+  STORAGE_ACCESS_KEY_ID: *x-rustfs-access-key
+  STORAGE_SECRET_ACCESS_KEY: *x-rustfs-secret-key
+  STORAGE_PUBLIC_BUCKET: fastgpt-public
+  STORAGE_PRIVATE_BUCKET: fastgpt-private
+  STORAGE_S3_ENDPOINT: http://fastgpt-rustfs:9000 # 协议://域名(IP):端口
+  STORAGE_S3_FORCE_PATH_STYLE: true
+  STORAGE_S3_MAX_RETRIES: 3
+# Log 配置
+x-log-config: &x-log-config
+  LOG_ENABLE_CONSOLE: true
+  LOG_CONSOLE_LEVEL: debug
+  LOG_ENABLE_OTEL: false
+  LOG_OTEL_LEVEL: info
+  LOG_OTEL_URL: http://localhost:4318/v1/logs
+# 容器运行环境可能会自动注入 HTTP_PROXY/HTTPS_PROXY。
+# 明确绕过 compose 内部服务，避免内部请求被代理劫持。
+x-no-proxy-config: &x-no-proxy-config
+  NO_PROXY: localhost,127.0.0.1,::1,fastgpt-app,fastgpt-plugin,fastgpt-code-sandbox,fastgpt-agent-sandbox-proxy,fastgpt-opensandbox-server,fastgpt-volume-manager,fastgpt-aiproxy,fastgpt-aiproxy-pg,fastgpt-rustfs,fastgpt-mongo,fastgpt-redis,fastgpt-vector,host.docker.internal,*.orb.internal,*.orb.local
+  no_proxy: localhost,127.0.0.1,::1,fastgpt-app,fastgpt-plugin,fastgpt-code-sandbox,fastgpt-agent-sandbox-proxy,fastgpt-opensandbox-server,fastgpt-volume-manager,fastgpt-aiproxy,fastgpt-aiproxy-pg,fastgpt-rustfs,fastgpt-mongo,fastgpt-redis,fastgpt-vector,host.docker.internal,*.orb.internal,*.orb.local
+
+# 向量库相关配置
+x-vec-config: &x-vec-config
+  PG_URL: postgresql://username:338872c66af8bac7db70d2f283fd2da1@fastgpt-vector:5432/postgres
+
+services:
+  fastgpt-vector:
+    image: docker.m.daocloud.io/pgvector/pgvector:0.8.7-pg18
+    container_name: fastgpt-pg
+    restart: always
+    networks:
+      - data
+    environment:
+      # 这里的配置只有首次运行生效。修改后，重启镜像是不会生效的。需要把持久化数据删除再重启，才有效果
+      - POSTGRES_USER=username
+      - POSTGRES_PASSWORD=338872c66af8bac7db70d2f283fd2da1
+      - POSTGRES_DB=postgres
+    volumes:
+      - fastgpt-pg:/var/lib/postgresql
+    healthcheck:
+      test: ['CMD', 'pg_isready', '-U', 'username', '-d', 'postgres']
+      interval: 5s
+      timeout: 5s
+      retries: 10
+  fastgpt-mongo:
+    image: docker.m.daocloud.io/library/mongo:8.3.17 # x86_64 CPU 需满足 MongoDB 8.x 的指令集要求
+    container_name: fastgpt-mongo
+    restart: always
+    networks:
+      - data
+    command: mongod --keyFile /data/mongodb.key --replSet rs0
+    environment:
+      - MONGO_INITDB_ROOT_USERNAME=myusername
+      - MONGO_INITDB_ROOT_PASSWORD=b05121621cef63eace5588f232652c9a
+    volumes:
+      - fastgpt-mongo:/data/db
+    healthcheck:
+      test: ['CMD', 'mongosh', '-u', 'myusername', '-p', 'b05121621cef63eace5588f232652c9a', '--authenticationDatabase', 'admin', '--eval', "quit(db.hello().isWritablePrimary ? 0 : 1)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    entrypoint:
+      - bash
+      - -c
+      - |
+        # Bash 作为 PID 1 时显式转发停止信号，并等待 mongod 完成数据落盘。
+        mongo_pid=
+        stop_mongo() {
+          trap '' TERM INT
+          # 覆盖后台进程刚启动、PID 尚未赋值时收到信号的窗口。
+          local pid="$${mongo_pid:-$$!}"
+          if [ -n "$$pid" ]; then
+            kill -TERM "$$pid" 2>/dev/null || true
+            wait "$$pid"
+            exit $$?
+          fi
+          exit 0
+        }
+        trap stop_mongo TERM INT
+
+        openssl rand -base64 128 > /data/mongodb.key
+        chmod 400 /data/mongodb.key
+        chown 999:999 /data/mongodb.key
+        # mongosh 在副本集尚未初始化时抛出 code 94；其他错误交由启动循环重试。
+        echo 'try {
+          rs.status();
+        } catch (error) {
+          if (error.code !== 94) throw error;
+          rs.initiate({
+            _id: "rs0",
+            members: [{ _id: 0, host: "fastgpt-mongo:27017" }]
+          });
+        }' > /data/initReplicaSet.js
+        # 启动MongoDB服务
+        docker-entrypoint.sh "$$@" &
+        mongo_pid=$$!
+
+        # 认证未就绪或镜像仍处于临时初始化进程时继续等待，仅为真正的副本集进程初始化。
+        # 通过后台执行和 wait 保持信号可响应，避免 mongosh 连接等待阻塞停库。
+        until {
+          mongosh --quiet -u myusername -p b05121621cef63eace5588f232652c9a --authenticationDatabase admin /data/initReplicaSet.js &
+          wait $$!
+        }; do
+          if ! kill -0 "$$mongo_pid" 2>/dev/null; then
+            wait "$$mongo_pid"
+            exit $$?
+          fi
+          echo "Waiting for MongoDB replica set initialization..."
+          sleep 2
+        done
+
+        # 等待同一个 mongod 进程，并保留其退出状态。
+        wait "$$mongo_pid"
+  fastgpt-redis:
+    image: registry.cn-hangzhou.aliyuncs.com/fastgpt/redis:7.2-alpine
+    container_name: fastgpt-redis
+    networks:
+      - data
+    restart: always
+    command: |
+      redis-server --requirepass 0ad227e2b54800277abefbecb1b46be8 --loglevel warning --maxclients 10000 --appendonly yes --save 60 10 --maxmemory 4gb --maxmemory-policy noeviction
+    healthcheck:
+      test: ['CMD', 'redis-cli', '-a', 'b05121621cef63eace5588f232652c9a', 'ping']
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 30s
+    volumes:
+      - fastgpt-redis:/data
+  fastgpt-rustfs:
+    image: docker.m.daocloud.io/rustfs/rustfs:1.0.4
+    container_name: fastgpt-rustfs
+    restart: always
+    ports:
+      - 9000:9000
+      - 9001:9001
+    networks:
+      - data
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      RUSTFS_ACCESS_KEY: *x-rustfs-access-key
+      RUSTFS_SECRET_KEY: *x-rustfs-secret-key
+      # 默认单盘 SNSD 拓扑。RustFS 1.0.4 校验多盘 EC 的每个目录必须落在不同物理磁盘，
+      # 单机只有一块盘时写 /data/rustfs{0...3} 会 FATAL 启动失败。
+      RUSTFS_VOLUMES: /data
+      RUSTFS_ADDRESS: :9000
+      RUSTFS_CONSOLE_ADDRESS: :9001
+      RUSTFS_CONSOLE_ENABLE: "true"
+      RUSTFS_OBS_LOGGER_LEVEL: error
+      RUSTFS_OBS_LOG_DIRECTORY: /logs
+    volumes:
+      # 命名卷继承镜像内 rustfs(uid 10001) 的目录属主；改成 bind mount 时需保证宿主机目录对 10001 可写
+      - fastgpt-rustfs:/data
+    healthcheck:
+      test: ['CMD-SHELL', 'curl -fsS http://127.0.0.1:9000/health && curl -fsS http://127.0.0.1:9001/rustfs/console/health']
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      # 首次启动需要初始化数据目录和 Console，预留较宽的启动窗口
+      start_period: 40s
+
+  fastgpt-app:
+    container_name: fastgpt-app
+    image: ghcr.dockerproxy.net/labring/fastgpt:v4.18.0
+    # 为在途 HTTP 请求和 Redis/数据库连接清理预留停机时间。
+    stop_grace_period: 30s
+    ports:
+      - 3000:3000
+    networks:
+      - data
+      - app
+      - codesandbox
+      - aiproxy
+    depends_on:
+      fastgpt-mongo:
+        condition: service_healthy
+      fastgpt-vector:
+        condition: service_healthy
+      fastgpt-redis:
+        condition: service_healthy
+      fastgpt-rustfs:
+        condition: service_healthy
+      fastgpt-code-sandbox:
+        condition: service_healthy
+      fastgpt-plugin:
+        condition: service_healthy
+    restart: always
+    configs:
+      # 仅在首次空库启动时导入实例默认配置；已有数据库配置不会被后续修改覆盖。
+      - source: fastgpt-default-config
+        target: /app/projects/app/defaultConfig.json
+    environment:
+      # 完整变量请参考: https://github.com/labring/FastGPT/blob/main/projects/app/.env.template
+      # 站点、子服务（Code Sandbox / Agent Sandbox）、性能并发、文档解析等业务配置已迁入管理后台，
+      # 由上方挂载的 /app/projects/app/defaultConfig.json 在首次空库启动时初始化。
+      <<: [*x-share-db-config, *x-vec-config, *x-log-config, *x-no-proxy-config]
+      HOSTNAME: 0.0.0.0
+      # ==================== 基础与密钥 ====================
+      # root key（最高权限）
+      ROOT_KEY: *x-system-key
+      # 数据库最大连接数
+      DB_MAX_LINK: 20
+      # 文件阅读时的密钥
+      FILE_TOKEN_KEY: 0c87a5f5f834d5bb19e8455b915165bebf83b9462d968f688b21a04fe8ef626a
+      # 密钥加密 key
+      AES256_SECRET_KEY: d7f040c29b5bb70d7e6d37a3b6e4bf81d6c0f4ebc590cf9a218f87445f6ca169
+      # Invoke 反向调用 JWT 密钥，至少 32 位
+      INVOKE_TOKEN_SECRET: 242d30851e8cb73c0068c63cf0d4393066b9e627cfb6c836e866eea6dbdf2fce
+
+      # ==================== 服务地址与集成 ====================
+      # plugin 地址
+      PLUGIN_BASE_URL: http://fastgpt-plugin:3000
+      PLUGIN_TOKEN: *x-plugin-auth-token
+      # AI Proxy 的地址，如果配了该地址，优先使用
+      AIPROXY_API_ENDPOINT: http://fastgpt-aiproxy:3000
+      # AI Proxy 的 Admin Token，与 AI Proxy 中的环境变量 ADMIN_KEY 一致
+      AIPROXY_API_TOKEN: *x-aiproxy-token
+
+      # ==================== 安全与可观测 ====================
+      # 是否校验反向代理传入的客户端 IP（经由 Nginx/网关反代时按需开启并填写 TRUSTED_PROXY_IPS）
+      TRUSTED_PROXY_ENABLE: false
+      TRUSTED_PROXY_IPS:
+      # 传递给 OTLP 收集器的服务名称
+      LOG_OTEL_SERVICE_NAME: fastgpt-client
+  fastgpt-code-sandbox:
+    container_name: fastgpt-code-sandbox
+    image: ghcr.dockerproxy.net/labring/fastgpt-code-sandbox:v5.0.2
+    networks:
+      - codesandbox
+    restart: always
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      <<: [*x-log-config, *x-no-proxy-config]
+      LOG_OTEL_SERVICE_NAME: fastgpt-code-sandbox
+      SANDBOX_TOKEN: *x-code-sandbox-token
+      # ===== Resource Limits =====
+      # Maximum API JSON body size (MB), including variables
+      SANDBOX_API_MAX_BODY_MB: 8
+      # Execution timeout per request (ms)
+      SANDBOX_MAX_TIMEOUT: 60000
+      # Maximum allowed memory per user code execution (MB)
+      # Note: System automatically adds 50MB for runtime overhead
+      # Actual process limit = SANDBOX_MAX_MEMORY_MB + 50MB
+      SANDBOX_MAX_MEMORY_MB: 256
+      SANDBOX_MAX_OUTPUT_MB: 10
+
+      # ===== Process Pool =====
+      # Number of pre-warmed worker processes (JS + Python)
+      SANDBOX_POOL_SIZE: 5
+
+      # ===== Network Request Limits =====
+      # Whether to check if the request is to a private network
+      CHECK_INTERNAL_IP: true
+      # Maximum number of HTTP requests per execution
+      SANDBOX_REQUEST_MAX_COUNT: 30
+      # Timeout for each outbound HTTP request (ms)
+      SANDBOX_REQUEST_TIMEOUT: 60000
+      # Maximum response body size for outbound requests
+      SANDBOX_REQUEST_MAX_RESPONSE_MB: 10
+      # Maximum request body size for outbound requests (MB)
+      SANDBOX_REQUEST_MAX_BODY_MB: 5
+
+      # ===== Module Control =====
+      # JS allowed modules whitelist (comma-separated)
+      SANDBOX_JS_ALLOWED_MODULES: lodash,dayjs,moment,uuid,crypto-js,qs,url,querystring
+      # Python allowed modules whitelist (comma-separated)
+      SANDBOX_PYTHON_ALLOWED_MODULES: math,cmath,decimal,fractions,random,statistics,collections,array,heapq,bisect,queue,copy,itertools,functools,operator,string,re,difflib,textwrap,unicodedata,codecs,datetime,time,calendar,_strptime,json,csv,base64,binascii,struct,hashlib,hmac,secrets,uuid,typing,abc,enum,dataclasses,contextlib,pprint,weakref,numpy,pandas,matplotlib
+    healthcheck:
+      test: [
+        'CMD',
+        'node',
+        '-e',
+        "fetch('http://localhost:3000/health').then((res) => { if (!res.ok) throw new Error(String(res.status)); })"
+      ]
+      interval: 30s
+      timeout: 20s
+      retries: 3
+  fastgpt-plugin:
+    image: ghcr.dockerproxy.net/labring/fastgpt-plugin:v1.3.0
+    container_name: fastgpt-plugin
+    restart: always
+    networks:
+      - data
+      - app
+    environment:
+      <<: [*x-share-db-config, *x-log-config, *x-no-proxy-config]
+      # plugin 服务使用独立数据库，避免和 FastGPT 主库集合冲突。
+      MONGODB_URI: mongodb://myusername:b05121621cef63eace5588f232652c9a@fastgpt-mongo:27017/fastgpt-plugin?authSource=admin
+      MONGO_MAX_LINK: 100
+      AUTH_TOKEN: *x-plugin-auth-token
+      FASTGPT_BASE_URL: http://fastgpt-app:3000
+      # 工具网络请求，最大请求和响应体
+      SERVICE_REQUEST_MAX_CONTENT_LENGTH: 10
+      # 最大 API 请求体大小
+      MAX_API_SIZE: 10
+      # 传递给 OTLP 收集器的服务名称
+      LOG_OTEL_SERVICE_NAME: fastgpt-plugin
+    depends_on:
+      fastgpt-mongo:
+        condition: service_healthy
+      fastgpt-rustfs:
+        condition: service_healthy
+    healthcheck:
+      test: ['CMD', 'curl', '-f', 'http://localhost:3000/health']
+      interval: 30s
+      timeout: 20s
+      retries: 3
+
+  # OpenSandbox Server 和 Volume Manager 仅需在 app 内网中访问。
+  fastgpt-opensandbox-server:
+    image: sandbox-registry.cn-zhangjiakou.cr.aliyuncs.com/opensandbox/server:release-1.2.1
+    container_name: fastgpt-opensandbox-server
+    restart: always
+    networks:
+      - app
+    # 通过 Docker 宿主机访问运行时和 egress 容器映射的端口。
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - /Users/movingj/.orbstack/run/docker.sock:/var/run/docker.sock
+    configs:
+      - source: opensandbox-config
+        target: /etc/opensandbox/config.toml
+    environment:
+      <<: [*x-no-proxy-config]
+      SANDBOX_CONFIG_PATH: /etc/opensandbox/config.toml
+    healthcheck:
+      test:
+        [
+          'CMD',
+          'python',
+          '-c',
+          "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:8090/health',timeout=3).status==200 else 1)"
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  fastgpt-volume-manager:
+    image: ghcr.dockerproxy.net/labring/fastgpt-agent-volume-manager:v0.5.0
+    container_name: fastgpt-volume-manager
+    restart: always
+    networks:
+      - app
+    volumes:
+      - /Users/movingj/.orbstack/run/docker.sock:/var/run/docker.sock:ro
+    environment:
+      <<: [*x-no-proxy-config]
+      PORT: 3000
+      VM_RUNTIME: docker
+      VM_AUTH_TOKEN: *x-volume-manager-auth-token
+      VM_LOG_LEVEL: info
+    healthcheck:
+      test:
+        [
+          'CMD',
+          'node',
+          '-e',
+          "fetch('http://localhost:3000/health').then((res) => { if (!res.ok) process.exit(1); }).catch(() => process.exit(1));"
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # 仅用于预拉取运行时镜像，不会随 docker compose up 启动。
+  opensandbox-agent-sandbox-image:
+    image: ghcr.dockerproxy.net/labring/fastgpt-agent-sandbox:v0.5.0
+    profiles:
+      - prepull
+  opensandbox-execd-image:
+    image: sandbox-registry.cn-zhangjiakou.cr.aliyuncs.com/opensandbox/execd:release-1.2.1
+    profiles:
+      - prepull
+  opensandbox-egress-image:
+    image: sandbox-registry.cn-zhangjiakou.cr.aliyuncs.com/opensandbox/egress:release-1.2.1
+    profiles:
+      - prepull
+
+  # 浏览器访问 Agent Sandbox 的鉴权代理，生产环境应通过独立域名反向代理 3006 端口。
+  fastgpt-agent-sandbox-proxy:
+    image: ghcr.dockerproxy.net/labring/fastgpt-agent-sandbox-proxy:v0.5.0
+    container_name: fastgpt-agent-sandbox-proxy
+    restart: always
+    networks:
+      - app
+    ports:
+      - 3006:1006
+    environment:
+      <<: [*x-no-proxy-config]
+      PORT: 1006
+      AGENT_SANDBOX_PROXY_SECRET: *x-agent-sandbox-proxy-secret
+      FASTGPT_APP_URL: http://fastgpt-app:3000
+      FASTGPT_APP_REQUEST_TIMEOUT_SECS: 60
+      RUST_LOG: info,fastgpt_agent_sandbox_proxy=debug
+
+  # AI Proxy
+  fastgpt-aiproxy:
+    image: registry.cn-hangzhou.aliyuncs.com/labring/aiproxy:v0.8.1
+    container_name: fastgpt-aiproxy
+    restart: unless-stopped
+    depends_on:
+      fastgpt-aiproxy-pg:
+        condition: service_healthy
+    networks:
+      - aiproxy
+    environment:
+      # 对应 fastgpt 里的AIPROXY_API_TOKEN
+      ADMIN_KEY: *x-aiproxy-token
+      # 错误日志详情保存时间（小时）
+      LOG_DETAIL_STORAGE_HOURS: 1
+      # 数据库连接地址
+      SQL_DSN: postgres://postgres:3e29e0dfe18c4154182738a3f01d8e53@fastgpt-aiproxy-pg:5432/aiproxy
+      # 最大重试次数
+      RETRY_TIMES: 3
+      # 不需要计费
+      BILLING_ENABLED: false
+      # 不需要严格检测模型
+      DISABLE_MODEL_CONFIG: true
+    healthcheck:
+      test: ['CMD', 'curl', '-f', 'http://localhost:3000/api/status']
+      interval: 5s
+      timeout: 5s
+      retries: 10
+  fastgpt-aiproxy-pg:
+    image: docker.m.daocloud.io/library/postgres:18.7 # docker hub
+    restart: unless-stopped
+    container_name: fastgpt-aiproxy-pg
+    volumes:
+      - fastgpt-aiproxy_pg:/var/lib/postgresql
+    networks:
+      - aiproxy
+    environment:
+      TZ: Asia/Shanghai
+      POSTGRES_USER: postgres
+      POSTGRES_DB: aiproxy
+      POSTGRES_PASSWORD: 3e29e0dfe18c4154182738a3f01d8e53
+    healthcheck:
+      test: ['CMD', 'pg_isready', '-U', 'postgres', '-d', 'aiproxy']
+      interval: 5s
+      timeout: 5s
+      retries: 10
+networks:
+  data:
+    name: fastgpt_data
+  vector:
+    name: fastgpt_vector
+  app:
+    name: fastgpt_app
+  codesandbox:
+    name: fastgpt_codesandbox
+  aiproxy:
+    name: fastgpt_aiproxy
+
+volumes:
+  fastgpt-pg:
+  fastgpt-mongo:
+  fastgpt-redis:
+  fastgpt-rustfs:
+  fastgpt-milvus-rustfs:
+  fastgpt-milvus-etcd:
+  fastgpt-milvus-data:
+  fastgpt-ob-data:
+  fastgpt-ob-config:
+  fastgpt-seekdb-data:
+  fastgpt-aiproxy_pg:
+
+configs:
+  # FastGPT 首次空库启动默认配置（挂载为 /app/projects/app/defaultConfig.json）
+  # 仅在系统实例配置域全部为空时导入一次，后续请在管理后台修改。
+  fastgpt-default-config:
+    content: |
+      {
+        "site": {
+          "publicUrl": "http://localhost:3000"
+        },
+        "subservice": {
+          "codeSandbox": {
+            "enabled": true,
+            "url": "http://fastgpt-code-sandbox:3000",
+            "token": "2609dcd71ebdb06f7d91fcfff7a5bf0b3452d247ff2b8bbc1aea75981f6c782d"
+          },
+          "agentSandbox": {
+            "enabled": true,
+            "proxy": {
+              "wsUrl": "ws://localhost:3006",
+              "previewUrl": "http://localhost:3006",
+              "secret": "1b58a4ed7fe334fb3f8e2e4463d1c309bdf5acf11336663a1b56e8e011d18830"
+            },
+            "opensandbox": {
+              "baseUrl": "http://fastgpt-opensandbox-server:8090",
+              "apiKey": "991d5be37637d65b4e118a8f3651d9d904857c2d863301acc62a8c3451e4d96a",
+              "runtime": "docker",
+              "image": "ghcr.dockerproxy.net/labring/fastgpt-agent-sandbox:v0.5.0",
+              "useServerProxy": true,
+              "volumeManagerUrl": "http://fastgpt-volume-manager:3000",
+              "volumeManagerToken": "6c86064fd05534f3dec3939811b97e45cd54562f240627e91b7eb4bbfdcfb69f",
+              "volumeNamePrefix": "fastgpt-session"
+            }
+          }
+        }
+      }
+  opensandbox-config:
+    content: |
+      [server]
+      host = "0.0.0.0"
+      port = 8090
+      api_key = "991d5be37637d65b4e118a8f3651d9d904857c2d863301acc62a8c3451e4d96a"
+      log_level = "INFO"
+
+      [runtime]
+      type = "docker"
+      execd_image = "sandbox-registry.cn-zhangjiakou.cr.aliyuncs.com/opensandbox/execd:release-1.2.1"
+
+      [egress]
+      image = "sandbox-registry.cn-zhangjiakou.cr.aliyuncs.com/opensandbox/egress:release-1.2.1"
+
+      [docker]
+      network_mode = "bridge"
+      host_ip = "host.docker.internal"
+
+      [ingress]
+      mode = "direct"
