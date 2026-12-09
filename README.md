@@ -312,11 +312,13 @@ curl -X POST http://127.0.0.1:8000/api/tools/call \
 
 ## 部署到 Vercel
 
-Vercel 上用**两个项目**分别托管前后端：Next.js 前端走 Vercel 原生支持，FastAPI 后端走 Python Serverless Functions。仓库里已经写好了对应配置，环境变量模板见 `vercel.env.example`。
+现在用**一个 Vercel 项目 + Services** 同时托管前后端：Next.js 前端和 FastAPI 后端一起构建、共享同一个域名。仓库里已经写好了对应配置，环境变量模板见 `vercel.env.example`。
+
+> Services 目前是 Vercel 的 Beta 能力，所有套餐可用；如果更看重稳定性，也可以改回两个项目分别部署。
 
 ### 1. 使用自定义公网 PostgreSQL
 
-Vercel **访问不到本机的 Docker PostgreSQL**。你自己的公网 PostgreSQL 可以直接用，不需要改用 Vercel Postgres——只需在 **API 项目**的环境变量里设置 `DATABASE_URL`：
+Vercel **访问不到本机的 Docker PostgreSQL**。你自己的公网 PostgreSQL 可以直接用，不需要改用 Vercel Postgres——只需在**同一个 Vercel 项目**的环境变量里设置 `DATABASE_URL`：
 
 ```text
 DATABASE_URL=postgresql://user:pass@host:5432/dbname?sslmode=require
@@ -343,11 +345,23 @@ DATABASE_URL='postgresql://user:pass@host:5432/dbname?sslmode=require' \
 
 脚本会脱敏打印 DSN，检查连通性、pgvector 版本，以及 `chunks.embedding` 的维度是否与 `EMBEDDING_DIM` 一致。若有建扩展权限，也可以加 `--create-extension`。
 
-### 2. 部署 API 项目
+### 2. 部署单项目 Services
 
-- 从 Git 仓库新建 Vercel Project，**Root Directory 保持项目根目录**。
-- `vercel.json` 声明 `framework: python`；`pyproject.toml` 指定入口 `app.main:app`；`.python-version` 固定 Python 3.13。
-- 按 `vercel.env.example` 的「API 项目」部分配置环境变量，重点是 `DATABASE_URL`、`FRONTEND_URL`、模型 Key / 地址。
+- 从 Git 仓库新建 Vercel Project，**Root Directory 保持仓库根目录**。
+- Application / Framework Preset 让 Vercel 自动识别即可；根 `vercel.json` 会声明两个 service：
+  - `web`：目录 `web/`，框架 Next.js；
+  - `api`：目录 `.`，入口 `app.main:app`。
+- 路由规则写在根 `vercel.json`：
+  - `/api/*`、`/docs`、`/openapi.json` → `api` service；
+  - 其他路径 → `web` service。
+- 所有环境变量都填在这一个项目里。前端要设置：
+
+```text
+NEXT_PUBLIC_API_BASE=
+```
+
+留空表示走同源请求，浏览器会访问 `https://<project>.vercel.app/api/...`，不需要额外 CORS 或 API 域名。`NEXT_PUBLIC_*` 是构建时注入的，改完要重新部署。
+
 - Vercel 会自动注入 `VERCEL=1`。代码据此做了三件事：
   - 上传目录从项目内 `data/` 切到 `/tmp/minirag`（只有 `/tmp` 可写）；
   - 数据库连接改用 `NullPool`，避免 Serverless 留下闲置连接；
@@ -356,17 +370,14 @@ DATABASE_URL='postgresql://user:pass@host:5432/dbname?sslmode=require' \
 部署完成后验证：
 
 ```bash
-curl https://<api-project>.vercel.app/api/health
+curl https://<project>.vercel.app/api/health
 ```
 
-### 3. 部署 Web 项目
+打开 `https://<project>.vercel.app/?view=agent` 可直接看到接入指引。
 
-- 同一个仓库再建一个 Vercel Project，**Root Directory 设为 `web`**，框架选 Next.js。
-- 在 build 之前设置 `NEXT_PUBLIC_API_BASE=https://<api-project>.vercel.app`（`NEXT_PUBLIC_*` 是构建时注入的，改完要重新部署）。
-- 部署后访问 `https://<web-project>.vercel.app/?view=agent` 可直接看到接入指引。
+### 3. 已知限制
 
-### 4. 已知限制
-
+- Services 仍是 Beta；升级或配置变更以 Vercel 当前文档为准。
 - `/tmp` 里的原始上传文件**不保证跨请求保留**。片段已经写进数据库，检索正常；但「重新索引」可能因为找不到原文件而失败，需要重新上传，或后续接 Vercel Blob 存原文件。
 - Serverless 函数有执行时长上限。切分 + embedding + 入库是同步完成的，超大文档或慢 embedding 可能超时，建议先传小文档验证。
 - MCP stdio Server 不适合 Serverless，仍需在本地或常驻机器运行；页面里 MCP 配置显示的是当前机器的绝对路径。
@@ -399,13 +410,12 @@ app/                        # FastAPI 后端
     ├── ingest.py           # 入库流水线
     └── agent_tools.py      # 8 个 Agent 工具，MCP 与 HTTP 共用
 
-vercel.json                 # Vercel API 项目：Python 框架预设
+vercel.json                 # Vercel Services：web + api 两个 service 与路由
 pyproject.toml              # Vercel 入口 app.main:app
 .python-version             # Python 3.13
 vercel.env.example          # 两个 Vercel 项目的环境变量模板
 
-web/                        # Next.js 前端
-├── vercel.json             # Vercel Web 项目：Next.js 框架预设
+web/                        # Next.js 前端（Vercel Services 中的 web service）
 ├── app/page.tsx            # 状态编排 + 对话/知识库/接入三视图
 ├── components/
 │   ├── AgentPage.tsx       # Agent 接入指引与一键复制
