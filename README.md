@@ -375,7 +375,41 @@ curl https://<project>.vercel.app/api/health
 
 打开 `https://<project>.vercel.app/?view=agent` 可直接看到接入指引。
 
-### 3. 已知限制
+### 3. 配了 DATABASE_URL 却没生效？按这个顺序排查
+
+后端**只从进程环境变量读配置**，优先级是「环境变量 > `.env` > 代码默认值」。下面的清单按命中率从高到低排：
+
+1. **变量名必须是 `DATABASE_URL`**（全大写）。代码里字段叫 `database_url`，pydantic-settings 会做大小写不敏感映射，但 `DATABASE_URL_PROD`、`POSTGRES_URL` 这类名字它不认识。如果你用的是 Neon / Supabase 集成自动注入的变量（通常叫 `POSTGRES_URL` 或 `DATABASE_URL_UNPOOLED`），要么改名，要么把值复制一份到 `DATABASE_URL`。
+2. **改完环境变量必须重新部署**。Vercel 不会给已存在的部署热更新环境变量——这是最常见的「配了但没读到」。在 Deployments 里对最新一次部署点 Redeploy。
+3. **作用域要勾对**。在 Project Settings → Environment Variables 里，Production / Preview / Development 三个环境是分开的；只在 Development 里加了，生产环境仍然读不到。
+4. **值里不要带引号**。从文档复制时容易带上 `"`，代码会尝试剥掉成对引号，但更稳妥的写法是不加引号。
+5. **单项目 Services 下两个 service 共享同一组变量**，不需要给 `api` 单独配；如果你之前是两项目部署，记得变量要配在**后端那个项目**里。
+
+改完重新部署，先看这两个地方确认：
+
+```bash
+# 1) 看实际连的库、配置来源、数据库名（不返回密码）
+curl https://<project>.vercel.app/api/health/db
+
+# 2) 看函数启动日志，第一行就会打印脱敏 DSN 和来源
+#    Vercel → 项目 → Logs，筛选 /api/* 的请求
+```
+
+`/api/health/db` 的返回里：
+
+- `dsn`：脱敏后的连接串，确认 host / 库名是不是你期望的那个；
+- `source`：`env` 表示读到了环境变量，`.env` 表示读的是仓库里的 `.env`，`default` 表示**两边都没有、正在用代码里的本地默认值**（看到 `default` 就说明变量确实没生效）；
+- `connected` / `database` / `user`：真实连接结果，能直接看出是不是连到了别的库。
+
+启动日志形如：
+
+```text
+ 数据库    : postgresql://user:***@host:5432/dbname（来自 env）
+```
+
+看到 `（来自 default）` 或 DSN 指向 `127.0.0.1`，就是没读到变量。
+
+### 4. 已知限制
 
 - Services 仍是 Beta；升级或配置变更以 Vercel 当前文档为准。
 - `/tmp` 里的原始上传文件**不保证跨请求保留**。片段已经写进数据库，检索正常；但「重新索引」可能因为找不到原文件而失败，需要重新上传，或后续接 Vercel Blob 存原文件。

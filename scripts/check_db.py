@@ -18,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
 
-from app.config import settings
+from app.config import describe_db_source, settings
 from app.database import DATABASE_URL, engine
 
 
@@ -33,6 +33,7 @@ def main() -> int:
 
     masked = make_url(DATABASE_URL).render_as_string(hide_password=True)
     print(f"DSN: {masked}")
+    print(f"来源: {describe_db_source()}")
 
     ok = True
     try:

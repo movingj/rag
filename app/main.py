@@ -28,6 +28,12 @@ logger = logging.getLogger("minirag")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    from app.config import describe_db_source
+
+    logger.info("=" * 56)
+    logger.info(
+        " 数据库    : %s（来自 %s）", settings.db_url_masked, describe_db_source()
+    )
     init_db()
 
     # 数据库里保存的设置优先级高于 .env
@@ -95,6 +101,43 @@ async def health():
         ),
         "rerank_provider": settings.rerank_provider if settings.rerank_enabled else None,
     }
+
+
+@app.get("/api/health/db", tags=["health"])
+def health_db():
+    """诊断当前实际连的是哪个数据库、配置来自哪里。
+
+    排查「明明配了 DATABASE_URL 却没生效」时先看这个接口：
+    它同时返回脱敏 DSN、来源（env / .env / default）、数据库名和真实连通性。
+    注意它不会返回密码。
+    """
+    from sqlalchemy import text
+
+    from app.config import describe_db_source
+    from app.database import DATABASE_URL, engine
+
+    info: dict = {
+        "dsn": settings.db_url_masked,
+        "source": describe_db_source(),
+        "vercel": settings.vercel,
+    }
+    try:
+        with engine.connect() as conn:
+            version, database, user = conn.execute(
+                text("SELECT version(), current_database(), current_user")
+            ).one()
+        info.update(
+            connected=True,
+            database=database,
+            user=user,
+            server=str(version).split(",")[0],
+        )
+    except Exception as e:  # noqa: BLE001
+        info.update(connected=False, error=str(e)[:300])
+
+    # 这里单独打印一次未脱敏的驱动前缀，方便确认 psycopg 已就位
+    info["driver"] = DATABASE_URL.split("://", 1)[0] if "://" in DATABASE_URL else ""
+    return info
 
 
 @app.get("/", include_in_schema=False)

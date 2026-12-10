@@ -10,16 +10,20 @@ from app.config import settings
 
 
 def _normalize_dsn(url: str) -> str:
-    """把标准 DSN 补上 psycopg 驱动前缀。
+    """把标准 DSN 补上 psycopg 驱动前缀，并清掉常见的粘贴污染。
 
-    这样 .env 里可以直接粘 `postgresql://user:pass@host:5432/db`，
-    不用记 SQLAlchemy 的 `+psycopg` 写法。
+    这样 .env / Vercel 环境变量里可以直接粘
+    `postgresql://user:pass@host:5432/db`，不用记 SQLAlchemy 的 `+psycopg` 写法。
     """
-    if url.startswith("postgresql://"):
-        return url.replace("postgresql://", "postgresql+psycopg://", 1)
-    if url.startswith("postgres://"):
-        return url.replace("postgres://", "postgresql+psycopg://", 1)
-    return url
+    cleaned = (url or "").strip().strip("'\"").strip()
+    # 多行粘贴时只取第一行
+    if "\n" in cleaned:
+        cleaned = cleaned.splitlines()[0].strip()
+    if cleaned.startswith("postgresql://"):
+        return cleaned.replace("postgresql://", "postgresql+psycopg://", 1)
+    if cleaned.startswith("postgres://"):
+        return cleaned.replace("postgres://", "postgresql+psycopg://", 1)
+    return cleaned
 
 
 DATABASE_URL = _normalize_dsn(settings.database_url)
