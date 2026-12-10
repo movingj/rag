@@ -412,8 +412,11 @@ curl https://<project>.vercel.app/api/health/boot
 # 2) 服务正常吗？db_error 非 null 就是数据库初始化失败，原因直接写在里面
 curl https://<project>.vercel.app/api/health
 
-# 3) 连的是哪个库？
+# 3) 连的是哪个库？结构齐不齐？
 curl https://<project>.vercel.app/api/health/db
+
+# 4) 缺表就直接建（幂等）
+curl "https://<project>.vercel.app/api/health/db?init=true"
 ```
 
 `/api/health/boot` 的 `modules` 里如果出现 `MISSING`，就是依赖没装上（见上面 `pyproject.toml` 那条）。
@@ -469,7 +472,60 @@ curl https://<project>.vercel.app/api/health/db
 
 说明变量读到了，问题在数据库侧：IP 白名单（Neon / Supabase 默认放行所有 IP，自建库常需要加 `0.0.0.0/0` 或 Vercel 出口 IP）、SSL 要求（加 `?sslmode=require`）、账号权限、库名不存在。
 
-### 4. 已知限制
+### 4. 接口返回 500 怎么办
+
+部署后 `/api/datasets` 这类接口报 500，最常见的原因**不是代码问题，而是表没建出来**。
+
+从 0.1.0 起，未捕获异常不再只返回一句 `Internal Server Error`，而是带上真实原因和修复建议：
+
+```json
+{
+  "detail": "ProgrammingError: (psycopg.errors.UndefinedTable) relation \"datasets\" does not exist ...",
+  "hint": "数据表还没建出来。访问 /api/health/db?init=true 自动建表；若提示无权创建 vector 扩展，需用超级用户执行 CREATE EXTENSION vector;"
+}
+```
+
+`detail` 是异常类型 + 前 300 个字符（不含堆栈，避免泄露文件路径）；`hint` 会按错误特征给出对应的下一步操作。
+
+**最快的修法**：直接访问
+
+```bash
+curl "https://<project>.vercel.app/api/health/db?init=true"
+```
+
+它会尝试建表（幂等，重复调用无害），并把结果写回 `init` 字段：
+
+- `"init": "ok"` —— 建表成功，再访问一次业务接口即可；
+- `"init": "failed: RuntimeError: 数据库缺少 pgvector 扩展，且当前账号无权创建。..."` —— 当前账号不是超级用户，需要 DBA 先执行一次：
+
+  ```sql
+  CREATE EXTENSION vector;
+  ```
+
+  之后重新访问 `?init=true`。
+
+`/api/health/db` 还会返回结构检查结果，不用再猜：
+
+| 字段 | 含义 |
+| --- | --- |
+| `pgvector` | 已装扩展的版本号，`null` 表示没装 |
+| `tables` | `public` schema 下现有的表 |
+| `missing_tables` | 按 ORM 模型推导出的缺失表（不是硬编码清单，新增模型会自动纳入） |
+| `chunks_embedding` | `chunks.embedding` 的实际类型，例如 `vector(512)`；与 `EMBEDDING_DIM` 不一致时检索会报维度错误 |
+| `hint` | 结构不完整时的修复提示 |
+
+其他常见 500 的 `hint` 对照：
+
+| 异常特征 | 真实原因 | 处理 |
+| --- | --- | --- |
+| `relation "x" does not exist` | 表没建 | `?init=true` |
+| `type "vector" does not exist` | 缺 pgvector 扩展 | 超级用户执行 `CREATE EXTENSION vector;` |
+| `password authentication failed` / `connection refused` | 连接串或网络问题 | 检查 `DATABASE_URL`、IP 白名单、`sslmode=require` |
+| `expected ... dimensions` | 向量维度不匹配 | 让 `EMBEDDING_DIM` 与库里的列定义一致 |
+
+另外 `/api/health` 的 `db_error` 字段会保留**启动时**的初始化错误。它是 `null` 说明启动阶段数据库是通的；非 `null` 说明那一次初始化就失败了，具体原因直接写在里面，不必翻 Vercel 日志。
+
+### 5. 已知限制
 
 - Services 仍是 Beta；升级或配置变更以 Vercel 当前文档为准。
 - `/tmp` 里的原始上传文件**不保证跨请求保留**。片段已经写进数据库，检索正常；但「重新索引」可能因为找不到原文件而失败，需要重新上传，或后续接 Vercel Blob 存原文件。

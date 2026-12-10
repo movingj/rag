@@ -9,9 +9,9 @@ from __future__ import annotations
 import logging
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 
 from app.api import chat, datasets, documents, search, settings as settings_api, tools as tools_api
 from app.config import settings
@@ -99,6 +99,39 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception):
+    """把未捕获异常的真实原因返回给调用方。
+
+    FastAPI 默认只返回 `Internal Server Error`，部署后排查非常痛苦——
+    日志在 Vercel 面板里翻，接口这边什么都看不到。
+    这里额外返回异常类型、简短信息和一条修复建议，但不返回堆栈
+    （避免泄露文件路径等内部信息）。
+    """
+    logger.error("未处理异常 %s %s: %s", request.method, request.url.path, exc, exc_info=True)
+
+    detail = f"{type(exc).__name__}: {str(exc)[:300]}"
+    hint = None
+    text_lower = str(exc).lower()
+
+    if "does not exist" in text_lower and "relation" in text_lower:
+        hint = (
+            "数据表还没建出来。访问 /api/health/db?init=true 自动建表；"
+            "若提示无权创建 vector 扩展，需用超级用户执行 CREATE EXTENSION vector;"
+        )
+    elif "vector" in text_lower and ("extension" in text_lower or "type" in text_lower):
+        hint = "数据库缺少 pgvector 扩展，请用超级用户执行 CREATE EXTENSION vector;"
+    elif "connection" in text_lower or "operationalerror" in text_lower:
+        hint = "数据库连接失败。检查 DATABASE_URL、IP 白名单、sslmode=require，详见 /api/health/db"
+    elif "vector(" in text_lower and "dimension" in text_lower:
+        hint = "向量维度不匹配，检查 EMBEDDING_DIM 与数据库列定义"
+
+    body: dict = {"detail": detail}
+    if hint:
+        body["hint"] = hint
+    return JSONResponse(status_code=500, content=body)
+
 app.include_router(datasets.router)
 app.include_router(documents.router)
 app.include_router(search.router)
@@ -161,12 +194,15 @@ def health_boot():
 
 
 @app.get("/api/health/db", tags=["health"])
-def health_db():
+def health_db(init: bool = False):
     """诊断当前实际连的是哪个数据库、配置来自哪里。
 
     排查「明明配了 DATABASE_URL 却没生效」时先看这个接口：
     它同时返回脱敏 DSN、来源（env / .env / default）、数据库名和真实连通性。
     注意它不会返回密码。
+
+    加 `?init=true` 会尝试建表（幂等）。线上接口报 `relation "datasets" does not exist`
+    时，访问 `/api/health/db?init=true` 即可修复，不用手动跑 SQL。
     """
     from sqlalchemy import text
 
@@ -180,6 +216,18 @@ def health_db():
         # 环境里实际存在哪些数据库相关变量（值已脱敏）
         "env": describe_db_env(),
     }
+
+    if init:
+        # 手动触发一次初始化，并把结果记回 app.state，让 /api/health 同步反映
+        from app.database import init_db
+
+        try:
+            init_db()
+            app.state.db_error = None
+            info["init"] = "ok"
+        except Exception as e:  # noqa: BLE001
+            app.state.db_error = f"{type(e).__name__}: {e}"
+            info["init"] = f"failed: {type(e).__name__}: {str(e)[:300]}"
     try:
         with engine.connect() as conn:
             version, database, user = conn.execute(
@@ -191,6 +239,48 @@ def health_db():
             user=user,
             server=str(version).split(",")[0],
         )
+
+        # 光连通不够：接口 500 更常见的原因是表没建出来（relation does not exist）。
+        # 这里把 schema 状态一并查出来，省得用户只能看到一句 Internal Server Error。
+        with engine.connect() as conn:
+            ext = conn.execute(
+                text("SELECT extversion FROM pg_extension WHERE extname = 'vector'")
+            ).scalar()
+            tables = conn.execute(
+                text(
+                    "SELECT table_name FROM information_schema.tables "
+                    "WHERE table_schema = 'public'"
+                )
+            ).scalars().all()
+            vector_dim = conn.execute(
+                text(
+                    "SELECT format_type(a.atttypid, a.atttypmod) "
+                    "FROM pg_attribute a "
+                    "WHERE a.attrelid = 'chunks'::regclass "
+                    "AND a.attname = 'embedding' AND NOT a.attisdropped"
+                )
+            ).scalar() if "chunks" in tables else None
+
+        # 期望的表直接从 ORM metadata 取，避免手写清单和 models.py 不同步
+        # （之前硬编码漏了 query_logs，导致明明建好了还提示缺表）。
+        from app.database import Base
+        import app.models  # noqa: F401  确保模型已注册到 metadata
+
+        expected_tables = set(Base.metadata.tables)
+        missing = sorted(expected_tables - set(tables))
+        info.update(
+            pgvector=ext,
+            tables=sorted(tables),
+            missing_tables=missing,
+            chunks_embedding=vector_dim,
+        )
+        if missing or not ext:
+            info["hint"] = (
+                "数据库结构不完整，接口会报 500（relation does not exist）。"
+                "请用 /api/health/db?init=true 尝试自动建表；"
+                "若提示无权创建 vector 扩展，需用超级用户执行 "
+                "CREATE EXTENSION vector;"
+            )
     except Exception as e:  # noqa: BLE001
         info.update(connected=False, error=str(e)[:300])
 
