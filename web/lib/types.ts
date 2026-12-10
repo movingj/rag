@@ -86,6 +86,8 @@ export interface Health {
   retrieval_mode: string;
   rerank: string | null;
   rerank_provider: string | null;
+  // 启动时数据库初始化失败的原因；非 null 说明接口会大面积失败
+  db_error: string | null;
 }
 
 export interface Settings {

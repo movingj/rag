@@ -62,7 +62,14 @@ export default function Home() {
   useEffect(() => {
     api
       .health()
-      .then(setHealth)
+      .then((h) => {
+        setHealth(h);
+        // 后端活着但数据库初始化失败时，把真实原因直接抛给用户，
+        // 否则界面上只会看到一堆「加载知识库失败」。
+        if (h.db_error) {
+          notify(`数据库不可用：${h.db_error.slice(0, 200)}`);
+        }
+      })
       .catch((e) => {
         setHealth(null);
         // 后端连不上时，把实际请求的地址一起报出来。

@@ -366,10 +366,25 @@ DATABASE_URL='postgresql://user:pass@host:5432/dbname?sslmode=require' \
 > .venv/bin/python scripts/check_vercel.py
 > ```
 >
-> 脚本会检查每个 rewrite 的 service 名是否存在、root 目录是否真实、`entrypoint` 能否导入。
+> 脚本会检查每个 rewrite 的 service 名是否存在、root 目录是否真实、`entrypoint` 能否导入、
+> **以及依赖是否真的声明在 `pyproject.toml` 里**。
 >
 > 另外，service 收到的是**原始请求路径**：`/api/health` 到达后端仍是 `/api/health`，
 > 所以后端路由本来就带 `/api` 前缀，两边天然对齐，不需要在 rewrite 里做路径重写。
+
+> ⚠️ **`pyproject.toml` 一旦存在，Vercel 就只从它解析依赖，完全忽略 `requirements.txt`。**
+>
+> 这条踩过坑：之前 `pyproject.toml` 里只有 `[tool.vercel]`（为了指定 entrypoint），没有
+> `[project] dependencies`，于是 Vercel 认为项目零依赖，什么都没装，线上直接报：
+>
+> ```text
+> File "/var/task/app/main.py", line 12, in <module>
+>     from fastapi import FastAPI
+> ModuleNotFoundError: No module named 'fastapi'
+> ```
+>
+> 现在依赖同时写在 `pyproject.toml` 的 `[project] dependencies` 和 `requirements.txt` 里，
+> `scripts/check_vercel.py` 会校验两份是否一致。**改依赖时两个文件都要改。**
 
 - 所有环境变量都填在这一个项目里。**前端不需要配 `NEXT_PUBLIC_API_BASE`**，留空或不加都行：
 
@@ -388,11 +403,20 @@ NEXT_PUBLIC_API_BASE=
   - 数据库连接改用 `NullPool`，避免 Serverless 留下闲置连接；
   - 文档上传和「重建向量索引」改为**同步完成**，不依赖响应后的 `BackgroundTasks`。
 
-部署完成后验证：
+部署完成后按顺序验证这三个接口：
 
 ```bash
+# 1) 依赖装好了吗？不碰数据库，最快确认后端能否加载
+curl https://<project>.vercel.app/api/health/boot
+
+# 2) 服务正常吗？db_error 非 null 就是数据库初始化失败，原因直接写在里面
 curl https://<project>.vercel.app/api/health
+
+# 3) 连的是哪个库？
+curl https://<project>.vercel.app/api/health/db
 ```
+
+`/api/health/boot` 的 `modules` 里如果出现 `MISSING`，就是依赖没装上（见上面 `pyproject.toml` 那条）。
 
 打开 `https://<project>.vercel.app/?view=agent` 可直接看到接入指引。
 

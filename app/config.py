@@ -228,7 +228,17 @@ def get_settings() -> Settings:
             if found and _clean(found[1]):
                 s.database_url = _clean(found[1])
                 break
-    s.data_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        s.data_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        # 只读文件系统或权限不足时不要让整个应用导入失败，
+        # 否则所有接口都会 500，且报错信息埋在导入栈里很难看。
+        # 需要写文件的功能（上传）会自己再报错，其它接口照常可用。
+        import logging
+
+        logging.getLogger("minirag").warning(
+            "数据目录 %s 不可写（%s），上传功能将不可用", s.data_dir, e
+        )
     return s
 
 

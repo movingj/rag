@@ -1,2 +1,38 @@
+[project]
+name = "minirag"
+version = "0.1.0"
+description = "极简 RAG：知识库 + 混合检索 + 流式问答"
+requires-python = ">=3.12"
+# 依赖必须写在这里：Vercel 一旦发现 pyproject.toml，就只从这里解析依赖，
+# 会忽略 requirements.txt。之前这里只有 [tool.vercel]，依赖为空，
+# 导致线上 ModuleNotFoundError: No module named 'fastapi'。
+# 本地仍可用 requirements.txt 装环境，两份内容需保持一致
+# （scripts/check_vercel.py 会校验一致性）。
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
+    "sqlalchemy>=2.0",
+    "pydantic-settings>=2.4",
+    "numpy>=1.26",
+    "httpx>=0.27",
+    "python-multipart>=0.0.9",
+    "pypdf>=4.2",
+    "python-docx>=1.1",
+    "beautifulsoup4>=4.12",
+    "lxml>=5.2",
+    "psycopg[binary]>=3.2",
+    "pgvector>=0.3",
+    "mcp>=1.9,<2",
+]
+
+[build-system]
+# 显式声明构建后端，避免 pip 在安装项目时找不到 build-system 而报错
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+# 只把 app 包纳入，避免把 web/ 前端、data/ 数据目录当成 Python 包扫进去
+packages = ["app"]
+
 [tool.vercel]
 entrypoint = "app.main:app"

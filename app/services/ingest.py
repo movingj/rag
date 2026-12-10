@@ -21,11 +21,26 @@ from app.services.keyword_store import keyword_store
 logger = logging.getLogger(__name__)
 
 UPLOAD_DIR = settings.data_dir / "uploads"
-UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def _ensure_upload_dir() -> Path:
+    """按需创建上传目录。
+
+    不在模块导入时创建：Vercel 上如果目录不可写，导入失败会让整个应用
+    所有接口都 500。改成用到时才创建，失败也只影响上传功能。
+    """
+    try:
+        UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        raise RuntimeError(
+            f"上传目录不可写：{UPLOAD_DIR}（{e}）。"
+            "Vercel 上只有 /tmp 可写，请确认 VERCEL=1 已注入。"
+        ) from e
+    return UPLOAD_DIR
 
 
 def raw_path(document: Document) -> Path:
-    return UPLOAD_DIR / f"{document.id}.{document.source_type}"
+    return _ensure_upload_dir() / f"{document.id}.{document.source_type}"
 
 
 def save_raw(document: Document, data: bytes) -> None:

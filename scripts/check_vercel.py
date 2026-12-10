@@ -88,6 +88,64 @@ def main() -> int:
         except Exception as e:  # noqa: BLE001
             errors.append(f"entrypoint `{entry}` 导入失败: {e}")
 
+    # 依赖声明：Vercel 一旦发现 pyproject.toml 就只从这里解析依赖，
+    # 会忽略 requirements.txt。所以 pyproject.toml 必须真的写了 dependencies，
+    # 否则线上会 ModuleNotFoundError。
+    print()
+    print("依赖声明:")
+    pyproject = base / "pyproject.toml"
+    reqs = base / "requirements.txt"
+
+    if pyproject.exists():
+        text = pyproject.read_text(encoding="utf-8")
+        has_deps = "dependencies" in text
+        print(f"  pyproject.toml 存在，dependencies: {'有' if has_deps else '缺失'}")
+        if not has_deps:
+            errors.append(
+                "pyproject.toml 没有声明 [project] dependencies。"
+                "Vercel 只读 pyproject.toml 并忽略 requirements.txt，"
+                "会导致线上 ModuleNotFoundError: No module named 'fastapi'"
+            )
+        else:
+            try:
+                import tomllib
+            except ModuleNotFoundError:  # py<3.11
+                tomllib = None  # type: ignore[assignment]
+            if tomllib:
+                data = tomllib.loads(text)
+                deps = data.get("project", {}).get("dependencies", [])
+                print(f"    声明了 {len(deps)} 个依赖")
+                if reqs.exists() and deps:
+                    # 对比 requirements.txt 里出现但 pyproject 里没有的包名
+                    def norm(spec: str) -> str:
+                        name = spec.split(";")[0]
+                        for sep in (">=", "==", "<=", "~=", ">", "<", "["):
+                            name = name.split(sep)[0]
+                        return name.strip().lower()
+
+                    pj = {norm(d) for d in deps}
+                    req = {
+                        norm(line)
+                        for line in reqs.read_text(encoding="utf-8").splitlines()
+                        if line.strip() and not line.strip().startswith("#")
+                    }
+                    only_req = req - pj
+                    only_pj = pj - req
+                    if only_req:
+                        print(f"    ⚠ 只在 requirements.txt 里: {', '.join(sorted(only_req))}")
+                        errors.append(
+                            f"这些依赖只在 requirements.txt 里、pyproject.toml 里没有，"
+                            f"线上不会安装: {', '.join(sorted(only_req))}"
+                        )
+                    if only_pj:
+                        print(f"    只在 pyproject.toml 里: {', '.join(sorted(only_pj))}")
+                    if not only_req and not only_pj:
+                        print("    两份依赖声明一致 ok")
+    else:
+        print(f"  pyproject.toml 不存在，使用 requirements.txt（{'存在' if reqs.exists() else '缺失'}）")
+        if not reqs.exists():
+            errors.append("既没有 pyproject.toml 也没有 requirements.txt，线上不会有任何依赖")
+
     print()
     if errors:
         print("发现问题：")

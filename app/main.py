@@ -48,16 +48,27 @@ async def lifespan(app: FastAPI):
             " 请检查：1) 变量是否加在 Production 环境 "
             "2) 加完是否 Redeploy 3) Services 模式下是否只加到了 web 而不是 api"
         )
-    init_db()
 
-    # 数据库里保存的设置优先级高于 .env
-    db = SessionLocal()
+    # 初始化数据库。失败时**不要**让应用启动失败：
+    # 否则所有接口统一返回 500，而真实原因埋在启动日志里，极难排查。
+    # 这里记下错误，让 /api/health 和每个请求都能看到具体原因。
     try:
-        applied = runtime_config.load_and_apply(db)
-    finally:
-        db.close()
-    if applied:
-        logger.info("已从数据库加载配置: %s", ", ".join(applied))
+        init_db()
+        app.state.db_error = None
+    except Exception as e:  # noqa: BLE001
+        app.state.db_error = f"{type(e).__name__}: {e}"
+        logger.error("数据库初始化失败，服务仍会启动，但接口将不可用：%s", e)
+        logger.error("详细堆栈：", exc_info=True)
+
+    if app.state.db_error is None:
+        # 数据库里保存的设置优先级高于 .env
+        db = SessionLocal()
+        try:
+            applied = runtime_config.load_and_apply(db)
+        finally:
+            db.close()
+        if applied:
+            logger.info("已从数据库加载配置: %s", ", ".join(applied))
 
     embedder = await get_embedder()
     logger.info("=" * 56)
@@ -114,6 +125,38 @@ async def health():
             else None
         ),
         "rerank_provider": settings.rerank_provider if settings.rerank_enabled else None,
+        # 启动时数据库初始化失败的原因。非 None 说明接口会大面积失败，
+        # 具体原因直接看这里，不用去翻 Vercel 日志。
+        "db_error": getattr(app.state, "db_error", None),
+    }
+
+
+@app.get("/api/health/boot", tags=["health"])
+def health_boot():
+    """不需要数据库的启动自检：确认依赖装好了、入口能加载。
+
+    线上报 `ModuleNotFoundError: No module named 'fastapi'` 时，
+    这个接口能返回 200 就说明依赖正常；整个 500 则是依赖没装上。
+    它不碰数据库，所以数据库挂了也能访问。
+    """
+    import sys
+
+    modules = {}
+    for name in ("fastapi", "sqlalchemy", "psycopg", "pgvector", "numpy"):
+        try:
+            mod = __import__(name)
+            modules[name] = getattr(mod, "__version__", "ok")
+        except Exception as e:  # noqa: BLE001
+            modules[name] = f"MISSING ({type(e).__name__})"
+
+    return {
+        "python": sys.version.split()[0],
+        "modules": modules,
+        "vercel": settings.vercel,
+        "data_dir": str(settings.data_dir),
+        "data_dir_writable": settings.data_dir.exists(),
+        "db_error": getattr(app.state, "db_error", None),
+        "db_source": __import__("app.config", fromlist=["x"]).describe_db_source(),
     }
 
 
