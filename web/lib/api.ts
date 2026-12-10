@@ -15,7 +15,32 @@ import type {
   SettingsTestPayload,
 } from "./types";
 
-const BASE = process.env.NEXT_PUBLIC_API_BASE ?? "http://127.0.0.1:8000";
+/**
+ * 后端地址。
+ *
+ * 部署到 Vercel（单项目 Services）时前后端同源，应该请求 `/api/...` 相对路径，
+ * 也就是 BASE 必须为空字符串。这里不能写成 `env ?? "http://127.0.0.1:8000"`：
+ * Next.js 在构建时会把「值为空字符串的 NEXT_PUBLIC_*」直接优化掉，
+ * 于是 process.env.NEXT_PUBLIC_API_BASE 变成 undefined，?? 就回退到本地地址，
+ * 部署后浏览器就会去请求 http://127.0.0.1:8000（用户自己的电脑），必然失败。
+ *
+ * 所以判断逻辑是：显式配了非空地址才用它，否则一律走同源相对路径。
+ * 本地开发时前端在 :3000、后端在 :8000，不同源，需要在 web/.env.local 里
+ * 显式写 NEXT_PUBLIC_API_BASE=http://127.0.0.1:8000。
+ */
+const RAW_BASE = (process.env.NEXT_PUBLIC_API_BASE ?? "").trim();
+const BASE = RAW_BASE.replace(/\/+$/, "");
+
+/**
+ * 当前实际请求的后端前缀，用于排查「接口打到哪去了」。
+ * 空字符串表示同源相对路径（部署在 Vercel 时的正常状态）。
+ * 在浏览器控制台执行 `window.__MINIRAG_API_BASE__` 即可看到。
+ */
+export const API_BASE = BASE;
+
+if (typeof window !== "undefined") {
+  (window as unknown as Record<string, unknown>).__MINIRAG_API_BASE__ = BASE;
+}
 
 export class ApiError extends Error {
   status: number;

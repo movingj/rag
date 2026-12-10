@@ -357,13 +357,17 @@ DATABASE_URL='postgresql://user:pass@host:5432/dbname?sslmode=require' \
 - 路由规则写在根 `vercel.json`：
   - `/api/*`、`/docs`、`/openapi.json` → `api` service；
   - 其他路径 → `web` service。
-- 所有环境变量都填在这一个项目里。前端要设置：
+- 所有环境变量都填在这一个项目里。**前端不需要配 `NEXT_PUBLIC_API_BASE`**，留空或不加都行：
 
 ```text
 NEXT_PUBLIC_API_BASE=
 ```
 
 留空表示走同源请求，浏览器会访问 `https://<project>.vercel.app/api/...`，不需要额外 CORS 或 API 域名。`NEXT_PUBLIC_*` 是构建时注入的，改完要重新部署。
+
+> ⚠️ **千万不要在这里填 `http://127.0.0.1:8000`。** 那是本地开发用的地址，浏览器会去请求**用户自己的电脑**，所有接口都会失败。同理，如果部署后接口请求的是 `127.0.0.1:8000`，说明这个变量被配成了本地地址——删掉它然后 Redeploy。
+>
+> 补充一个坑：Next.js 在构建时会把「值为空字符串的 `NEXT_PUBLIC_*`」优化掉，变量在 bundle 里变成 `undefined`。所以代码里不能写 `env ?? "http://127.0.0.1:8000"`，否则空值会回退成本地地址。`web/lib/api.ts` 已改为「显式配了非空地址才用，否则一律走同源相对路径」。
 
 - Vercel 会自动注入 `VERCEL=1`。代码据此做了三件事：
   - 上传目录从项目内 `data/` 切到 `/tmp/minirag`（只有 `/tmp` 可写）；

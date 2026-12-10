@@ -7,7 +7,7 @@ import IconRail from "@/components/IconRail";
 import KnowledgeBasePage from "@/components/KnowledgeBasePage";
 import SettingsDialog from "@/components/SettingsDialog";
 import Sidebar from "@/components/Sidebar";
-import { api, streamChat } from "@/lib/api";
+import { API_BASE, api, streamChat } from "@/lib/api";
 import type {
   Conversation,
   Dataset,
@@ -60,7 +60,16 @@ export default function Home() {
   }, []);
 
   useEffect(() => {
-    api.health().then(setHealth).catch(() => setHealth(null));
+    api
+      .health()
+      .then(setHealth)
+      .catch((e) => {
+        setHealth(null);
+        // 后端连不上时，把实际请求的地址一起报出来。
+        // 如果是 127.0.0.1:8000，说明 NEXT_PUBLIC_API_BASE 被配成了本地地址。
+        const target = API_BASE || "同源（当前域名）";
+        notify(`后端连接失败：${e.message}（请求地址：${target}）`);
+      });
     loadDatasets()
       .then((list) => {
         if (list.length) setCurrentId((cur) => cur ?? list[0].id);
