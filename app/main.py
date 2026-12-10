@@ -15,7 +15,7 @@ from fastapi.responses import JSONResponse, RedirectResponse
 
 from app.api import chat, datasets, documents, search, settings as settings_api, tools as tools_api
 from app.config import settings
-from app.database import SessionLocal, init_db
+from app.database import SessionLocal, ensure_schema, schema_state
 from app.services import runtime_config
 from app.services.embedding import get_embedder
 from app.services.llm import llm_configured
@@ -52,8 +52,10 @@ async def lifespan(app: FastAPI):
     # 初始化数据库。失败时**不要**让应用启动失败：
     # 否则所有接口统一返回 500，而真实原因埋在启动日志里，极难排查。
     # 这里记下错误，让 /api/health 和每个请求都能看到具体原因。
+    # 注意 get_db() 也会调用 ensure_schema()，所以启动失败后，
+    # 第一个业务请求会自动重试一次（带冷却），不必手动干预。
     try:
-        init_db()
+        ensure_schema()
         app.state.db_error = None
     except Exception as e:  # noqa: BLE001
         app.state.db_error = f"{type(e).__name__}: {e}"
@@ -215,14 +217,14 @@ def health_db(init: bool = False):
         "vercel": settings.vercel,
         # 环境里实际存在哪些数据库相关变量（值已脱敏）
         "env": describe_db_env(),
+        # 本进程内的结构初始化状态：ready 表示已成功建表/补列过
+        "schema": schema_state(),
     }
 
     if init:
         # 手动触发一次初始化，并把结果记回 app.state，让 /api/health 同步反映
-        from app.database import init_db
-
         try:
-            init_db()
+            ensure_schema(force=True)
             app.state.db_error = None
             info["init"] = "ok"
         except Exception as e:  # noqa: BLE001
@@ -242,6 +244,15 @@ def health_db(init: bool = False):
 
         # 光连通不够：接口 500 更常见的原因是表没建出来（relation does not exist）。
         # 这里把 schema 状态一并查出来，省得用户只能看到一句 Internal Server Error。
+        #
+        # 期望的表/列直接从 ORM metadata 取，避免手写清单和 models.py 不同步
+        # （之前硬编码漏了 query_logs，导致明明建好了还提示缺表）。
+        # 注意用 `from app import models`：写成 `import app.models` 会把局部名字
+        # `app` 绑定成模块，遮蔽全局的 FastAPI 实例，导致下面引用 app.state 时
+        # 抛 UnboundLocalError。
+        from app import models  # noqa: F401  确保模型已注册到 metadata
+        from app.database import Base
+
         with engine.connect() as conn:
             ext = conn.execute(
                 text("SELECT extversion FROM pg_extension WHERE extname = 'vector'")
@@ -261,23 +272,39 @@ def health_db(init: bool = False):
                 )
             ).scalar() if "chunks" in tables else None
 
-        # 期望的表直接从 ORM metadata 取，避免手写清单和 models.py 不同步
-        # （之前硬编码漏了 query_logs，导致明明建好了还提示缺表）。
-        from app.database import Base
-        import app.models  # noqa: F401  确保模型已注册到 metadata
+            # 缺列同样会让接口 500（column xxx does not exist），
+            # 而且比缺表更隐蔽——表明明在。这一并查出来。
+            missing_columns: dict[str, list[str]] = {}
+            for table_name, table in Base.metadata.tables.items():
+                if table_name not in tables:
+                    continue
+                actual_cols = set(
+                    conn.execute(
+                        text(
+                            "SELECT column_name FROM information_schema.columns "
+                            "WHERE table_schema = 'public' AND table_name = :t"
+                        ),
+                        {"t": table_name},
+                    ).scalars()
+                )
+                lack = sorted(c.name for c in table.columns if c.name not in actual_cols)
+                if lack:
+                    missing_columns[table_name] = lack
 
         expected_tables = set(Base.metadata.tables)
         missing = sorted(expected_tables - set(tables))
+
         info.update(
             pgvector=ext,
             tables=sorted(tables),
             missing_tables=missing,
+            missing_columns=missing_columns,
             chunks_embedding=vector_dim,
         )
-        if missing or not ext:
+        if missing or missing_columns or not ext:
             info["hint"] = (
-                "数据库结构不完整，接口会报 500（relation does not exist）。"
-                "请用 /api/health/db?init=true 尝试自动建表；"
+                "数据库结构不完整，接口会报 500（relation / column does not exist）。"
+                "访问 /api/health/db?init=true 自动补齐；"
                 "若提示无权创建 vector 扩展，需用超级用户执行 "
                 "CREATE EXTENSION vector;"
             )

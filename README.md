@@ -348,6 +348,28 @@ DATABASE_URL='postgresql://user:pass@host:5432/dbname?sslmode=require' \
 
 脚本会脱敏打印 DSN，检查连通性、pgvector 版本，以及 `chunks.embedding` 的维度是否与 `EMBEDDING_DIM` 一致。若有建扩展权限，也可以加 `--create-extension`。
 
+#### 表结构自动同步（不需要手动建表）
+
+**部署到一个新的 PostgreSQL 时什么都不用做**：第一次收到请求时，应用会自动按 `app/models.py` 的定义建表、建索引。旧的库也照样能用——已有表不会被重建，只会补上缺的列和索引。
+
+具体行为：
+
+| 场景 | 自动处理 |
+| --- | --- |
+| 全新空库 | 建全部表 + 索引 |
+| 旧库缺表 | 建缺的表 |
+| 旧库缺列（如 `documents.dataset_id`） | `ALTER TABLE ADD COLUMN` 补上 |
+| 旧库缺索引 | 按 ORM 声明补建 |
+| 表里已有数据、新列又是 `NOT NULL` 且无默认值 | 跳过该列并打 WARNING（避免启动崩溃） |
+
+实现上有三点值得知道：
+
+- **不靠手写清单**。期望的表和列直接从 SQLAlchemy 的 `Base.metadata` 读出来跟实际库对比，所以以后在 `models.py` 里加了字段，**下次部署就自动生效，不用记得去某处登记**。（早期版本就是一份手写清单，漏了 `documents.dataset_id`，导致升级后所有文档接口报 `column documents.dataset_id does not exist`。）
+- **成功一次就缓存**。同一个进程内只做一次结构检查，之后每个请求只多一次布尔判断，没有额外开销。
+- **失败带冷却自动重试**。数据库暂时不可达时不会每个请求都去重试（15 秒冷却），但库恢复后**无需重启**，下一个请求会自动重试并完成建表。
+
+只补「缺的列和索引」，不改类型、不删列、不动已有约束——那属于数据库迁移工具的职责。
+
 ### 2. 部署单项目 Services
 
 - 从 Git 仓库新建 Vercel Project，**Root Directory 保持仓库根目录**。
@@ -474,43 +496,48 @@ curl https://<project>.vercel.app/api/health/db
 
 ### 4. 接口返回 500 怎么办
 
-部署后 `/api/datasets` 这类接口报 500，最常见的原因**不是代码问题，而是表没建出来**。
+部署后 `/api/datasets` 这类接口报 500，最常见的原因**不是代码问题，而是数据库结构没同步**（表没建、或列没补）。
+
+**大多数情况下什么都不用做**——库恢复或结构补齐后，下一个请求会自动重试完成同步（详见上面的「表结构自动同步」）。下面的内容是出问题时用来定位的。
 
 从 0.1.0 起，未捕获异常不再只返回一句 `Internal Server Error`，而是带上真实原因和修复建议：
 
 ```json
 {
-  "detail": "ProgrammingError: (psycopg.errors.UndefinedTable) relation \"datasets\" does not exist ...",
+  "detail": "ProgrammingError: (psycopg.errors.UndefinedColumn) column documents.dataset_id does not exist ...",
   "hint": "数据表还没建出来。访问 /api/health/db?init=true 自动建表；若提示无权创建 vector 扩展，需用超级用户执行 CREATE EXTENSION vector;"
 }
 ```
 
 `detail` 是异常类型 + 前 300 个字符（不含堆栈，避免泄露文件路径）；`hint` 会按错误特征给出对应的下一步操作。
 
-**最快的修法**：直接访问
+**想立刻强制同步一次**（跳过缓存和冷却）：
 
 ```bash
 curl "https://<project>.vercel.app/api/health/db?init=true"
 ```
 
-它会尝试建表（幂等，重复调用无害），并把结果写回 `init` 字段：
+它会立即重试建表 / 补列 / 补索引（幂等，重复调用无害），并把结果写回 `init` 字段：
 
-- `"init": "ok"` —— 建表成功，再访问一次业务接口即可；
+- `"init": "ok"` —— 同步成功，再访问一次业务接口即可；
 - `"init": "failed: RuntimeError: 数据库缺少 pgvector 扩展，且当前账号无权创建。..."` —— 当前账号不是超级用户，需要 DBA 先执行一次：
 
   ```sql
   CREATE EXTENSION vector;
   ```
 
-  之后重新访问 `?init=true`。
+  之后不用重启也不用重新部署，冷却期一过（15 秒）下一个请求会自动完成建表；也可以再访问一次 `?init=true` 立即触发。
 
 `/api/health/db` 还会返回结构检查结果，不用再猜：
 
 | 字段 | 含义 |
 | --- | --- |
+| `schema.ready` | 本进程内结构是否已成功同步过 |
+| `schema.error` | 上一次同步失败的原因 |
 | `pgvector` | 已装扩展的版本号，`null` 表示没装 |
 | `tables` | `public` schema 下现有的表 |
 | `missing_tables` | 按 ORM 模型推导出的缺失表（不是硬编码清单，新增模型会自动纳入） |
+| `missing_columns` | 每张表缺哪些列，例如 `{"documents": ["dataset_id"]}` |
 | `chunks_embedding` | `chunks.embedding` 的实际类型，例如 `vector(512)`；与 `EMBEDDING_DIM` 不一致时检索会报维度错误 |
 | `hint` | 结构不完整时的修复提示 |
 
@@ -518,7 +545,8 @@ curl "https://<project>.vercel.app/api/health/db?init=true"
 
 | 异常特征 | 真实原因 | 处理 |
 | --- | --- | --- |
-| `relation "x" does not exist` | 表没建 | `?init=true` |
+| `relation "x" does not exist` | 表没建 | 一般会自动建；想立刻生效用 `?init=true` |
+| `column x.y does not exist` | 旧库缺列 | 同上，会自动 `ALTER TABLE` 补列 |
 | `type "vector" does not exist` | 缺 pgvector 扩展 | 超级用户执行 `CREATE EXTENSION vector;` |
 | `password authentication failed` / `connection refused` | 连接串或网络问题 | 检查 `DATABASE_URL`、IP 白名单、`sslmode=require` |
 | `expected ... dimensions` | 向量维度不匹配 | 让 `EMBEDDING_DIM` 与库里的列定义一致 |
