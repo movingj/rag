@@ -119,6 +119,25 @@ export interface SettingsTest {
   embedding: ProbeResult;
   rerank: ProbeResult;
   chat: ProbeResult;
+  api_base?: string;
+  embedding_api_base?: string;
+  rerank_api_base?: string;
+}
+
+export interface SettingsTestPayload {
+  api_base?: string;
+  api_key?: string;
+  chat_model?: string;
+  temperature?: number;
+  embedding_provider?: string;
+  embedding_model?: string;
+  embedding_api_base?: string;
+  embedding_api_key?: string;
+  rerank_enabled?: boolean;
+  rerank_provider?: string;
+  rerank_model?: string;
+  rerank_api_base?: string;
+  rerank_api_key?: string;
 }
 
 export interface ModelList {

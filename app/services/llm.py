@@ -22,18 +22,31 @@ class LLMError(RuntimeError):
 
 
 async def chat_stream(
-    messages: list[dict], temperature: float | None = None, max_tokens: int | None = None
+    messages: list[dict],
+    temperature: float | None = None,
+    max_tokens: int | None = None,
+    *,
+    base: str | None = None,
+    key: str | None = None,
+    model: str | None = None,
 ) -> AsyncIterator[str]:
-    """流式产出 token 文本。"""
-    url = settings.api_base.rstrip("/") + "/chat/completions"
+    """流式产出 token 文本。
+
+    base / key / model 传了就覆盖当前配置，只给「测试连接」用。
+    """
+    api_base = settings.api_base if base is None else base
+    api_key = settings.api_key if key is None else key
+    chat_model = settings.chat_model if model is None else model
+
+    url = api_base.rstrip("/") + "/chat/completions"
     payload = {
-        "model": settings.chat_model,
+        "model": chat_model,
         "messages": messages,
         "temperature": settings.temperature if temperature is None else temperature,
         "max_tokens": settings.max_tokens if max_tokens is None else max_tokens,
         "stream": True,
     }
-    headers = {"Authorization": f"Bearer {settings.api_key}"}
+    headers = {"Authorization": f"Bearer {api_key}"}
 
     try:
         async with httpx.AsyncClient(timeout=settings.request_timeout) as client:

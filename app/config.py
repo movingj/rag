@@ -158,11 +158,24 @@ class Settings(BaseSettings):
             return "<无法解析>"
 
 
+def _find_env_var(key: str) -> tuple[str, str] | None:
+    """在进程环境里找这个配置对应的变量（大小写不敏感），返回 (变量名, 原始值)。
+
+    注意不能用 `os.getenv(key)`：那样只能精确匹配 `database_url`，
+    而 Vercel 上人填的是 `DATABASE_URL`，会漏判成「没配置」。
+    这里遍历 environ 做小写比较。
+    """
+    target = key.lower()
+    for name, value in os.environ.items():
+        if name.lower() == target:
+            return name, value
+    return None
+
+
 def _describe_source(key: str) -> str:
     """这个配置值是从哪来的：环境变量 / .env / 默认值。"""
-    if os.getenv(key) not in (None, ""):
-        return "env"
-    if os.getenv(key.upper()) not in (None, ""):
+    found = _find_env_var(key)
+    if found and found[1].strip() not in ("", "''", '""'):
         return "env"
     env_file = BASE_DIR / ".env"
     if env_file.exists():
@@ -179,9 +192,42 @@ def _describe_source(key: str) -> str:
     return "default"
 
 
+# Vercel / Neon / Supabase 集成常见注入的变量名。DATABASE_URL 没配时
+# 依次兜底，免得用户以为「配了数据库」其实配在了别的名字上。
+DB_URL_ALIASES = (
+    "DATABASE_URL",
+    "POSTGRES_URL",
+    "DATABASE_URL_UNPOOLED",
+    "POSTGRES_PRISMA_URL",
+    "POSTGRES_URL_NON_POOLING",
+)
+
+
+def resolve_database_url() -> tuple[str, str]:
+    """按优先级解析出 DSN 与它来自哪个环境变量名。
+
+    顺序：DATABASE_URL → 常见别名 → Settings 默认值。
+    返回的第二个值用于日志与 /api/health/db，方便一眼看出读的是哪个变量。
+    """
+    for name in DB_URL_ALIASES:
+        found = _find_env_var(name)
+        if found and _clean(found[1]):
+            return _clean(found[1]), found[0]
+    return settings.database_url, "default"
+
+
 @lru_cache
 def get_settings() -> Settings:
     s = Settings()
+    # 没有 DATABASE_URL 但配了 POSTGRES_URL 之类的别名时，用别名兜底。
+    # 判断依据是 Settings 拿到的是否还是代码里的默认值——只要用户
+    # 显式给了 DATABASE_URL（哪怕是同一串），pydantic 就会读成 env。
+    if _describe_source("database_url") != "env":
+        for name in DB_URL_ALIASES[1:]:
+            found = _find_env_var(name)
+            if found and _clean(found[1]):
+                s.database_url = _clean(found[1])
+                break
     s.data_dir.mkdir(parents=True, exist_ok=True)
     return s
 
@@ -190,4 +236,56 @@ settings = get_settings()
 
 
 def describe_db_source() -> str:
-    return _describe_source("database_url")
+    """返回 env:<变量名> / .env / default，便于日志直接看出读的是哪个变量。"""
+    name = resolve_database_url()[1]
+    if name != "default":
+        return f"env:{name}"
+    if _describe_source("database_url") == ".env":
+        return ".env"
+    return "default"
+
+
+def describe_db_env() -> dict:
+    """诊断用：环境里跟数据库相关的变量都在不在（值脱敏）。
+
+    排查「配了 DATABASE_URL 但没读到」时最有用的一步：
+    如果这里显示 DATABASE_URL 根本没出现，说明变量没注入到当前 service，
+    再怎么改代码也没用——要回去看 Vercel 的变量作用域和是否 Redeploy。
+    """
+    def mask(v: str) -> str:
+        v = (v or "").strip()
+        if "://" not in v:
+            return f"<{len(v)} 字符>" if v else "<空>"
+        head, _, tail = v.partition("://")
+        cred, _, host = tail.partition("@")
+        if ":" in cred:
+            user = cred.split(":", 1)[0]
+            cred = f"{user}:***"
+        return f"{head}://{cred}@{host}" if cred else v
+
+    found: dict[str, str] = {}
+    for name in DB_URL_ALIASES:
+        hit = _find_env_var(name)
+        if hit:
+            found[hit[0]] = mask(hit[1])
+
+    # 顺带列出所有「看起来是想配数据库、但名字不对」的变量，便于发现拼错。
+    # 只在名字里出现 DATABASE / POSTGRES / DB_URL / PG_URL 这类词时才提示，
+    # 避免把 HOMEBREW_PIP_INDEX_URL 这种无关变量也列出来。
+    keywords = ("DATABASE", "POSTGRES", "POSTGRESQL", "PG_URL", "DB_URL", "DB_URI")
+    suspicious = sorted(
+        {
+            n
+            for n, v in os.environ.items()
+            if any(k in n.upper() for k in keywords)
+            and ("://" in (v or "") or (v or "").lower().startswith("postgres"))
+        }
+        - set(found)
+    )
+
+    return {
+        "effective_var": resolve_database_url()[1],
+        "found": found,
+        "other_db_like_vars": suspicious,
+        "vercel": bool(os.getenv("VERCEL")),
+    }

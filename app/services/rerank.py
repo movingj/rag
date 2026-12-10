@@ -42,6 +42,49 @@ def resolve_rerank_endpoint() -> tuple[str, str]:
     return base, key
 
 
+def resolve_endpoint_with(
+    base: str | None,
+    key: str | None,
+    *,
+    emb_base: str | None = None,
+    emb_key: str | None = None,
+    chat_base: str | None = None,
+    chat_key: str | None = None,
+) -> tuple[str, str]:
+    """公开版本，给设置接口回显「本次实际用的地址」用。"""
+    return _resolve_with(
+        base,
+        key,
+        emb_base=emb_base,
+        emb_key=emb_key,
+        chat_base=chat_base,
+        chat_key=chat_key,
+    )
+
+
+def _resolve_with(
+    base: str | None,
+    key: str | None,
+    *,
+    emb_base: str | None = None,
+    emb_key: str | None = None,
+    chat_base: str | None = None,
+    chat_key: str | None = None,
+) -> tuple[str, str]:
+    """同一条回退链，但允许用「未保存的」值替换各层配置。"""
+    resolved_base = (
+        (base if base is not None else settings.rerank_api_base).strip()
+        or (emb_base if emb_base is not None else settings.embedding_api_base).strip()
+        or (chat_base if chat_base is not None else settings.api_base)
+    )
+    resolved_key = (
+        (key if key is not None else settings.rerank_api_key).strip()
+        or (emb_key if emb_key is not None else settings.embedding_api_key).strip()
+        or (chat_key if chat_key is not None else settings.api_key)
+    )
+    return resolved_base, resolved_key
+
+
 def _local_scores(query: str, documents: list[str]) -> list[float]:
     """本地兜底：query 的 token 有多少比例出现在候选里。"""
     q_tokens = set(tokenize(query))
@@ -58,20 +101,30 @@ async def rerank_scores(
     query: str,
     documents: list[str],
     top_n: int | None = None,
+    *,
+    provider: str | None = None,
+    base: str | None = None,
+    key: str | None = None,
+    model: str | None = None,
 ) -> list[float]:
-    """返回与 documents 等位的相关性分数（不排序）。"""
+    """返回与 documents 等位的相关性分数（不排序）。
+
+    provider / base / key / model 传了就覆盖当前配置，只给「测试连接」用。
+    """
     if not documents:
         return []
 
-    if settings.rerank_provider.strip().lower() == "local":
+    provider = (provider or settings.rerank_provider).strip().lower()
+    if provider == "local":
         return _local_scores(query, documents)
 
-    base, key = resolve_rerank_endpoint()
-    if not settings.rerank_model.strip():
+    base, key = _resolve_with(base, key)
+    model = settings.rerank_model if model is None else model
+    if not model.strip():
         raise RerankError("未配置重排模型（rerank_model）")
 
     payload: dict = {
-        "model": settings.rerank_model,
+        "model": model,
         "query": query,
         "documents": documents,
         "return_documents": False,
@@ -107,13 +160,48 @@ async def rerank_scores(
         raise RerankError(f"重排响应格式无法解析: {e}") from e
 
 
-async def probe() -> tuple[bool, str]:
-    """设置页「测试连接」用。"""
-    if not settings.rerank_enabled:
+async def probe(
+    *,
+    enabled: bool | None = None,
+    provider: str | None = None,
+    base: str | None = None,
+    key: str | None = None,
+    model: str | None = None,
+    emb_base: str | None = None,
+    emb_key: str | None = None,
+    chat_base: str | None = None,
+    chat_key: str | None = None,
+) -> tuple[bool, str]:
+    """设置页「测试连接」用。
+
+    传了参数就用参数，不读也不改全局 settings——弹窗里改了地址可以先测再存。
+    """
+    enabled = settings.rerank_enabled if enabled is None else enabled
+    if not enabled:
         return True, "未启用"
-    if settings.rerank_provider.strip().lower() == "local":
-        scores = await rerank_scores("连通性测试", ["这是一段用于测试的文本。"])
+
+    provider = (provider or settings.rerank_provider).strip().lower()
+    if provider == "local":
+        scores = await rerank_scores(
+            "连通性测试", ["这是一段用于测试的文本。"], provider="local"
+        )
         return True, f"本地 bigram · 得分 {scores[0]:.4f}"
-    base, _ = resolve_rerank_endpoint()
-    scores = await rerank_scores("连通性测试", ["这是一段用于测试的文本。"])
-    return True, f"{settings.rerank_model} · 得分 {scores[0]:.4f} · {base}"
+
+    resolved_base, resolved_key = _resolve_with(
+        base,
+        key,
+        emb_base=emb_base,
+        emb_key=emb_key,
+        chat_base=chat_base,
+        chat_key=chat_key,
+    )
+    model = settings.rerank_model if model is None else model
+    scores = await rerank_scores(
+        "连通性测试",
+        ["这是一段用于测试的文本。"],
+        provider=provider,
+        base=resolved_base,
+        key=resolved_key,
+        model=model,
+    )
+    return True, f"{model} · 得分 {scores[0]:.4f} · {resolved_base}"

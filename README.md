@@ -77,13 +77,6 @@
 
 DSN 默认是 `postgresql://rag:ragpass@127.0.0.1:5432/minirag`，跑在 Docker 容器 `rag-postgres` 里（镜像 `pgvector/pgvector:pg16`，已内置 pgvector）。
 
-```bash
-./scripts/pg.sh start     # 容器不存在会自动创建，已存在则启动
-./scripts/pg.sh status    # 容器状态 + pgvector 版本
-./scripts/pg.sh psql      # 直接进 minirag 库
-./scripts/pg.sh stop
-```
-
 首次需要建库并启用扩展（容器里 `rag` 是超级用户，可以直接建）：
 
 ```bash
@@ -157,10 +150,20 @@ curl -X PUT http://127.0.0.1:8000/api/settings \
   -H 'Content-Type: application/json' \
   -d '{"api_base":"https://api.deepseek.com/v1","api_key":"sk-xxx","chat_model":"deepseek-chat"}'
 
-curl -X POST http://127.0.0.1:8000/api/settings/test   # 实测 embedding + 对话
+curl -X POST http://127.0.0.1:8000/api/settings/test   # 实测 embedding + 重排 + 对话
 ```
 
 配置存在数据库 `app_settings` 表里，**保存即生效，不用重启**，优先级高于 `.env`。`GET /api/settings` 只返回掩码（`sk-1…cdef`），不返回明文。
+
+**「测试连接」测的是面板里当前填写的值，不是已保存的值。** 改完地址可以先点测试确认通了再保存；测试过程不写库、也不影响正在服务的进程（后端用局部变量覆盖，不碰全局 `settings`）。也可以直接把想试的配置放进请求体：
+
+```bash
+curl -X POST http://127.0.0.1:8000/api/settings/test \
+  -H 'Content-Type: application/json' \
+  -d '{"api_base":"https://new-api.example.com/v1","api_key":"sk-new","chat_model":"gpt-4o-mini"}'
+# body 留空 {} 时按已保存的配置测试
+# 响应里额外带 api_base / embedding_api_base / rerank_api_base，即本次实际请求的地址
+```
 
 面板里内置了 OpenAI / DeepSeek / 通义千问 / 本地 Ollama 四个预设，点一下就把地址和模型名填好。
 
@@ -379,16 +382,16 @@ curl https://<project>.vercel.app/api/health
 
 后端**只从进程环境变量读配置**，优先级是「环境变量 > `.env` > 代码默认值」。下面的清单按命中率从高到低排：
 
-1. **变量名必须是 `DATABASE_URL`**（全大写）。代码里字段叫 `database_url`，pydantic-settings 会做大小写不敏感映射，但 `DATABASE_URL_PROD`、`POSTGRES_URL` 这类名字它不认识。如果你用的是 Neon / Supabase 集成自动注入的变量（通常叫 `POSTGRES_URL` 或 `DATABASE_URL_UNPOOLED`），要么改名，要么把值复制一份到 `DATABASE_URL`。
-2. **改完环境变量必须重新部署**。Vercel 不会给已存在的部署热更新环境变量——这是最常见的「配了但没读到」。在 Deployments 里对最新一次部署点 Redeploy。
-3. **作用域要勾对**。在 Project Settings → Environment Variables 里，Production / Preview / Development 三个环境是分开的；只在 Development 里加了，生产环境仍然读不到。
-4. **值里不要带引号**。从文档复制时容易带上 `"`，代码会尝试剥掉成对引号，但更稳妥的写法是不加引号。
-5. **单项目 Services 下两个 service 共享同一组变量**，不需要给 `api` 单独配；如果你之前是两项目部署，记得变量要配在**后端那个项目**里。
+1. **改完环境变量必须重新部署**。Vercel 不会给已存在的部署热更新环境变量——这是最常见的「配了但没读到」。在 Deployments 里对最新一次部署点 Redeploy。**注意：`settings` 是进程启动时读一次的模块级单例，不重新部署就永远是旧值。**
+2. **作用域要勾对**。在 Project Settings → Environment Variables 里，Production / Preview / Development 三个环境是分开的；只在 Development 里加了，生产环境仍然读不到。检查时看清列表里那个变量后面标的环境标签。
+3. **确认加在了这个项目上**。如果是两项目部署，变量要加在**后端项目**里；单项目 Services 下两个 service 共享同一组变量，不需要单独给 `api` 配。
+4. **变量名拼写**。代码认 `DATABASE_URL`，另外自动兜底 `POSTGRES_URL` / `DATABASE_URL_UNPOOLED` / `POSTGRES_PRISMA_URL` / `POSTGRES_URL_NON_POOLING`（Neon / Supabase 集成注入的常见名字）。但 `DATABASE_URI`、`DB_URL`、`DATABASE_URL_PROD` 这类名字**不认**——诊断接口会把它们列在 `env.other_db_like_vars` 里。
+5. **值里不要带引号**。从文档复制时容易带上 `"`，代码会剥掉成对引号，但更稳妥的写法是不加引号。
 
 改完重新部署，先看这两个地方确认：
 
 ```bash
-# 1) 看实际连的库、配置来源、数据库名（不返回密码）
+# 1) 看实际连的库、配置来源、环境里有哪些数据库变量（全部脱敏）
 curl https://<project>.vercel.app/api/health/db
 
 # 2) 看函数启动日志，第一行就会打印脱敏 DSN 和来源
@@ -398,16 +401,31 @@ curl https://<project>.vercel.app/api/health/db
 `/api/health/db` 的返回里：
 
 - `dsn`：脱敏后的连接串，确认 host / 库名是不是你期望的那个；
-- `source`：`env` 表示读到了环境变量，`.env` 表示读的是仓库里的 `.env`，`default` 表示**两边都没有、正在用代码里的本地默认值**（看到 `default` 就说明变量确实没生效）；
+- `source`：`env:DATABASE_URL` 表示从该环境变量读到，`env:POSTGRES_URL` 表示走的是别名兜底，`.env` 表示读的是仓库里的 `.env`，`default` 表示**两边都没有、正在用代码里的本地默认值**；
+- `env.found`：**当前进程里真实存在的数据库变量**，值已脱敏。这里是空的 → 变量根本没注入到这个 service；
+- `env.other_db_like_vars`：名字像数据库连接但不被识别的变量，通常是拼错了；
 - `connected` / `database` / `user`：真实连接结果，能直接看出是不是连到了别的库。
 
 启动日志形如：
 
 ```text
- 数据库    : postgresql://user:***@host:5432/dbname（来自 env）
+ 数据库    : postgresql://user:***@host:5432/dbname（来自 env:DATABASE_URL）
 ```
 
-看到 `（来自 default）` 或 DSN 指向 `127.0.0.1`，就是没读到变量。
+在 Vercel 上看到 `（来自 default）` 时，日志还会额外打一条 `ERROR`，把「找到的数据库变量」和「疑似拼错的变量」一并列出。
+
+#### 如果 `source` 是 `default`、`env.found` 是空的
+
+说明变量确实没到进程里，与代码无关。按这个顺序确认：
+
+1. Vercel → Settings → Environment Variables，`DATABASE_URL` 那一行的环境标签是否包含 **Production**；
+2. 变量是否加在**这个项目**（不是同账号的另一个项目）；
+3. 加完是否点了 **Redeploy**（改代码和改变量是两件事，只 push 代码不会带上新变量）；
+4. 打开 `https://<project>.vercel.app/api/health/db` 时，域名是不是你以为的那个部署——预览域名和正式域名的变量可能不同。
+
+#### 如果 `env.found` 里有、但 `connected` 是 `false`
+
+说明变量读到了，问题在数据库侧：IP 白名单（Neon / Supabase 默认放行所有 IP，自建库常需要加 `0.0.0.0/0` 或 Vercel 出口 IP）、SSL 要求（加 `?sslmode=require`）、账号权限、库名不存在。
 
 ### 4. 已知限制
 

@@ -120,21 +120,34 @@ def resolve_embedding_endpoint() -> tuple[str, str]:
     return base, key
 
 
-def build_embedder():
+def build_embedder(
+    *,
+    provider: str | None = None,
+    base: str | None = None,
+    key: str | None = None,
+    model: str | None = None,
+) -> MockEmbedder | OpenAIEmbedder:
     """按 provider 构造 embedder。
 
     `auto` 刻意等同于 `mock`：向量列是固定维度的，一旦「有 Key 就自动切远程模型」，
     维度会从 512 突变到 1536，历史数据直接失效。所以真实向量必须显式选 `openai`，
     由设置接口负责探测维度并迁移表结构。
+
+    四个关键字参数只给「测试连接」用：传了就覆盖当前配置，不落库、不动全局单例。
     """
-    provider = settings.embedding_provider.lower()
+    provider = (provider or settings.embedding_provider).lower()
     if provider == "openai":
-        base, key = resolve_embedding_endpoint()
+        if base is None or key is None:
+            cur_base, cur_key = resolve_embedding_endpoint()
+            base = cur_base if base is None else base
+            key = cur_key if key is None else key
         if not key:
             raise EmbeddingError(
                 "embedding_provider=openai 但未配置 Key（向量服务 Key 和对话 Key 都是空的）"
             )
-        return OpenAIEmbedder(base, key, settings.embedding_model, settings.request_timeout)
+        return OpenAIEmbedder(
+            base, key, model or settings.embedding_model, settings.request_timeout
+        )
     return MockEmbedder(settings.mock_dim)
 
 

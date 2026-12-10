@@ -149,10 +149,36 @@ class ProbeResult(BaseModel):
     detail: str = ""
 
 
+class SettingsTestRequest(BaseModel):
+    """测试连接时可以带上弹窗里当前填写的值（不落库）。
+
+    只在测试时生效，用于「改完地址先点测试、确认没问题再保存」的流程。
+    字段为 None 表示沿用已保存的配置。
+    """
+
+    api_base: str | None = None
+    api_key: str | None = None
+    chat_model: str | None = None
+    temperature: float | None = None
+    embedding_provider: str | None = None
+    embedding_model: str | None = None
+    embedding_api_base: str | None = None
+    embedding_api_key: str | None = None
+    rerank_enabled: bool | None = None
+    rerank_provider: str | None = None
+    rerank_model: str | None = None
+    rerank_api_base: str | None = None
+    rerank_api_key: str | None = None
+
+
 class SettingsTestOut(BaseModel):
     embedding: ProbeResult
     rerank: ProbeResult
     chat: ProbeResult
+    # 本次测试实际使用的配置，方便核对「测的到底是不是我填的那个地址」
+    api_base: str = ""
+    embedding_api_base: str = ""
+    rerank_api_base: str = ""
 
 
 class ModelListRequest(BaseModel):

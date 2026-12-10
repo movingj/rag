@@ -28,12 +28,26 @@ logger = logging.getLogger("minirag")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    from app.config import describe_db_source
+    from app.config import describe_db_env, describe_db_source
 
     logger.info("=" * 56)
     logger.info(
         " 数据库    : %s（来自 %s）", settings.db_url_masked, describe_db_source()
     )
+    if settings.vercel and describe_db_source() == "default":
+        # 部署在 Vercel 却用了默认的 127.0.0.1，一定是没读到变量。
+        # 把排查线索直接打到日志里，省得再猜。
+        env_info = describe_db_env()
+        logger.error(
+            " 环境变量 DATABASE_URL 未生效！当前进程里没有找到它。"
+            " 找到的数据库相关变量: %s；疑似拼错: %s",
+            env_info["found"] or "无",
+            env_info["other_db_like_vars"] or "无",
+        )
+        logger.error(
+            " 请检查：1) 变量是否加在 Production 环境 "
+            "2) 加完是否 Redeploy 3) Services 模式下是否只加到了 web 而不是 api"
+        )
     init_db()
 
     # 数据库里保存的设置优先级高于 .env
@@ -113,13 +127,15 @@ def health_db():
     """
     from sqlalchemy import text
 
-    from app.config import describe_db_source
+    from app.config import describe_db_env, describe_db_source
     from app.database import DATABASE_URL, engine
 
     info: dict = {
         "dsn": settings.db_url_masked,
         "source": describe_db_source(),
         "vercel": settings.vercel,
+        # 环境里实际存在哪些数据库相关变量（值已脱敏）
+        "env": describe_db_env(),
     }
     try:
         with engine.connect() as conn:

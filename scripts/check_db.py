@@ -18,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
 
-from app.config import describe_db_source, settings
+from app.config import describe_db_env, describe_db_source, settings
 from app.database import DATABASE_URL, engine
 
 
@@ -34,6 +34,13 @@ def main() -> int:
     masked = make_url(DATABASE_URL).render_as_string(hide_password=True)
     print(f"DSN: {masked}")
     print(f"来源: {describe_db_source()}")
+
+    env_info = describe_db_env()
+    if env_info["found"]:
+        print(f"环境变量: {', '.join(env_info['found'])}（生效的是 {env_info['effective_var']}）")
+    if env_info["other_db_like_vars"]:
+        print(f"⚠ 疑似拼错的变量: {', '.join(env_info['other_db_like_vars'])}")
+        print("  这些变量名不被识别，请改成 DATABASE_URL 或 POSTGRES_URL。")
 
     ok = True
     try:

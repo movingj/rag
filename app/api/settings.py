@@ -22,6 +22,7 @@ from app.schemas import (
     ResetVectorsOut,
     SettingsOut,
     SettingsTestOut,
+    SettingsTestRequest,
     SettingsUpdate,
 )
 from app.services import ingest, llm, runtime_config
@@ -169,46 +170,121 @@ async def update_settings(payload: SettingsUpdate, db: Session = Depends(get_db)
     return _to_out(db)
 
 
+def _clean(value: str | None) -> str | None:
+    """前端传来的值统一去掉首尾空白与成对引号，避免测试和保存结果不一致。"""
+    if value is None:
+        return None
+    v = value.strip()
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+        v = v[1:-1].strip()
+    return v
+
+
 @router.post("/test", response_model=SettingsTestOut)
-async def test_settings():
-    """实测一次 embedding 和一次对话，返回可读的结果。"""
+async def test_settings(payload: SettingsTestRequest | None = None):
+    """按弹窗里当前填写的值实测 embedding / 重排 / 对话。
+
+    关键点：**不读也不改全局 settings**，所有参数都是显式传入的局部变量。
+    这样「改了地址先点测试」不会污染正在服务的进程，也不需要先保存再测。
+    payload 为 None 时退化为「用已保存的配置测试」。
+    """
+    from app.services import rerank as rerank_svc
     from app.services.embedding import resolve_embedding_endpoint
 
+    p = payload or SettingsTestRequest()
+
+    chat_base = _clean(p.api_base) if p.api_base is not None else settings.api_base
+    chat_key = _clean(p.api_key) if p.api_key is not None else settings.api_key
+    chat_model = (
+        _clean(p.chat_model) if p.chat_model is not None else settings.chat_model
+    ) or settings.chat_model
+    temperature = settings.temperature if p.temperature is None else p.temperature
+
+    emb_provider = p.embedding_provider or settings.embedding_provider
+    emb_model = _clean(p.embedding_model) or settings.embedding_model
+    emb_base = _clean(p.embedding_api_base)
+    emb_key = _clean(p.embedding_api_key)
+
+    # 与 resolve_embedding_endpoint 同一套回退：留空则复用对话服务
+    eff_emb_base = emb_base or chat_base
+    eff_emb_key = emb_key or chat_key
+
     try:
-        embedder = build_embedder()
+        embedder = build_embedder(
+            provider=emb_provider,
+            base=eff_emb_base,
+            key=eff_emb_key,
+            model=emb_model,
+        )
         vec = await embedder.embed(["连通性测试"])
-        base, _ = resolve_embedding_endpoint()
         emb = ProbeResult(
-            ok=True, detail=f"{embedder.name} · {vec.shape[1]} 维 · {base}"
+            ok=True, detail=f"{embedder.name} · {vec.shape[1]} 维 · {eff_emb_base}"
         )
     except Exception as e:  # noqa: BLE001
         emb = ProbeResult(ok=False, detail=str(e)[:200])
 
-    from app.services import rerank as rerank_svc
+    rerank_enabled = settings.rerank_enabled if p.rerank_enabled is None else p.rerank_enabled
+    rerank_provider = p.rerank_provider or settings.rerank_provider
+    rerank_model = _clean(p.rerank_model)
+    rerank_base = _clean(p.rerank_api_base)
+    rerank_key = _clean(p.rerank_api_key)
 
     try:
-        ok, detail = await rerank_svc.probe()
+        ok, detail = await rerank_svc.probe(
+            enabled=rerank_enabled,
+            provider=rerank_provider,
+            base=rerank_base,
+            key=rerank_key,
+            model=rerank_model if p.rerank_model is not None else settings.rerank_model,
+            emb_base=emb_base,
+            emb_key=emb_key,
+            chat_base=chat_base,
+            chat_key=chat_key,
+        )
         rerank = ProbeResult(ok=ok, detail=detail)
     except Exception as e:  # noqa: BLE001
         rerank = ProbeResult(ok=False, detail=str(e)[:200])
 
-    if not llm.llm_configured():
+    # 报告本次真正用到的地址，前端据此显示「测的是哪个」
+    if rerank_enabled and rerank_provider.strip().lower() == "local":
+        eff_rerank_base = "local"
+    else:
+        eff_rerank_base, _ = rerank_svc.resolve_endpoint_with(
+            rerank_base,
+            rerank_key,
+            emb_base=emb_base,
+            emb_key=emb_key,
+            chat_base=chat_base,
+            chat_key=chat_key,
+        )
+
+    if not chat_key:
         chat = ProbeResult(ok=False, detail="未配置 API Key")
     else:
         try:
             chunks: list[str] = []
             async for piece in llm.chat_stream(
                 [{"role": "user", "content": "只回复两个字：正常"}],
-                temperature=0,
+                temperature=0 if temperature is None else temperature,
                 max_tokens=16,
+                base=chat_base,
+                key=chat_key,
+                model=chat_model,
             ):
                 chunks.append(piece)
             reply = "".join(chunks).strip() or "（空响应）"
-            chat = ProbeResult(ok=True, detail=f"{settings.chat_model} · 回复「{reply[:20]}」")
+            chat = ProbeResult(ok=True, detail=f"{chat_model} · 回复「{reply[:20]}」")
         except Exception as e:  # noqa: BLE001
             chat = ProbeResult(ok=False, detail=str(e)[:200])
 
-    return SettingsTestOut(embedding=emb, rerank=rerank, chat=chat)
+    return SettingsTestOut(
+        embedding=emb,
+        rerank=rerank,
+        chat=chat,
+        api_base=chat_base,
+        embedding_api_base=eff_emb_base,
+        rerank_api_base=eff_rerank_base,
+    )
 
 
 # 明显不是对话用途的模型不塞进对话模型下拉候选里

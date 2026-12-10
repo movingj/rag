@@ -193,11 +193,34 @@ export default function SettingsDialog({ open, onClose, onSaved, notify }: Props
     }
   }
 
+  /**
+   * 用弹窗里「当前填写」的值测试，而不是已保存的值。
+   * 密钥只在用户改过时才带上（未改时传 undefined，后端沿用已保存的 Key）。
+   */
+  function buildTestPayload() {
+    return {
+      api_base: form.api_base,
+      api_key: keyDirty ? keyInput : undefined,
+      chat_model: form.chat_model,
+      temperature: form.temperature,
+      embedding_provider: form.embedding_provider,
+      embedding_model: form.embedding_model,
+      embedding_api_base: form.embedding_api_base,
+      embedding_api_key: embKeyDirty ? embKeyInput : undefined,
+      rerank_enabled: form.rerank_enabled,
+      rerank_provider: form.rerank_provider,
+      rerank_model: form.rerank_model,
+      rerank_api_base: form.rerank_api_base,
+      rerank_api_key: rerankKeyDirty ? rerankKeyInput : undefined,
+    };
+  }
+
   async function handleTest() {
     setTesting(true);
     setTest(null);
+    setError("");
     try {
-      setTest(await api.testSettings());
+      setTest(await api.testSettings(buildTestPayload()));
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -609,6 +632,10 @@ export default function SettingsDialog({ open, onClose, onSaved, notify }: Props
 
           {test && (
             <div className="space-y-1.5 rounded-lg bg-gray-50 p-3">
+              <p className="text-[11px] leading-relaxed text-muted">
+                按当前填写的内容测试（未保存），对话地址：
+                <span className="font-mono text-ink">{test.api_base || form.api_base}</span>
+              </p>
               {(
                 [
                   ["向量模型", test.embedding],
