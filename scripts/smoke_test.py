@@ -22,6 +22,15 @@ from scripts.demo_docs import DOC_A, DOC_B, DOC_C  # noqa: E402
 
 
 async def main() -> int:
+    # 先校验部署配置：rewrite 指向不存在的 service 时 Vercel 只在请求时返回 404，
+    # 构建阶段不报错，很容易漏到线上。
+    print("0) 校验 vercel.json 路由配置")
+    from scripts.check_vercel import main as check_vercel
+
+    if check_vercel() != 0:
+        print("vercel.json 配置有问题，部署后会 404")
+        return 1
+
     init_db()
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:

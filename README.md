@@ -357,6 +357,20 @@ DATABASE_URL='postgresql://user:pass@host:5432/dbname?sslmode=require' \
 - 路由规则写在根 `vercel.json`：
   - `/api/*`、`/docs`、`/openapi.json` → `api` service；
   - 其他路径 → `web` service。
+
+> ⚠️ **`destination.service` 的值必须是 `services` 里定义过的名字**（这里是 `api` 和 `web`）。
+> 写成 `app`、`backend` 之类的名字时，Vercel **构建阶段不会报错**，但请求会返回 **404**——
+> 因为路由指向了一个不存在的 service。改动 `vercel.json` 后跑一次校验：
+>
+> ```bash
+> .venv/bin/python scripts/check_vercel.py
+> ```
+>
+> 脚本会检查每个 rewrite 的 service 名是否存在、root 目录是否真实、`entrypoint` 能否导入。
+>
+> 另外，service 收到的是**原始请求路径**：`/api/health` 到达后端仍是 `/api/health`，
+> 所以后端路由本来就带 `/api` 前缀，两边天然对齐，不需要在 rewrite 里做路径重写。
+
 - 所有环境变量都填在这一个项目里。**前端不需要配 `NEXT_PUBLIC_API_BASE`**，留空或不加都行：
 
 ```text

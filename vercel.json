@@ -11,9 +11,9 @@
     }
   },
   "rewrites": [
-    { "source": "/api/(.*)", "destination": { "service": "app" } },
-    { "source": "/docs", "destination": { "service": "app" } },
-    { "source": "/openapi.json", "destination": { "service": "app" } },
+    { "source": "/api/(.*)", "destination": { "service": "api" } },
+    { "source": "/docs", "destination": { "service": "api" } },
+    { "source": "/openapi.json", "destination": { "service": "api" } },
     { "source": "/(.*)", "destination": { "service": "web" } }
   ]
 }
